@@ -196,7 +196,15 @@ function perform(dir: String) -> Int touches files, commands, input, clock {
     let mutable body: String = "\{";
     body = body + quoted_json("status") + ":" + quoted_json("done") + ",";
     body = body + quoted_json("exit") + ":" + to_string(outcome.exit) + ",";
-    body = body + quoted_json("ms") + ":" + to_string(outcome.ms) + ",";
+    // `-1` from `elapsed_ms` means the wall clock stepped backwards mid-run, so the duration is not
+    // known. `null` is the only honest JSON for that: a consumer reading a number cannot tell a broken
+    // measurement from a fast one, and `0` is the number that lies most convincingly.
+    body = body + quoted_json("ms") + ":";
+    if outcome.ms < 0 {
+        body = body + "null,";
+    } else {
+        body = body + to_string(outcome.ms) + ",";
+    }
     body = body + quoted_json("timed_out") + ":";
     if outcome.timed_out {
         body = body + "true,";

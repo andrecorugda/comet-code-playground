@@ -305,16 +305,34 @@ function backend() -> String allocates touches commands, files, input {
 // I read that paragraph and quoted it in a commit message. Measured before believing the correction:
 // 322ms across a 250ms sleep, which is the sleep plus a process spawn.
 //
-// **It is a WALL clock and that is a real caveat rather than a hedge.** It can step backwards when the
-// machine's time is corrected, so a duration spanning an NTP step can come out negative. For a status
-// badge and a run record the numbers are honest; a timeout that must never go backwards is still
-// genuinely blocked, because `CLOCK_MONOTONIC` is 1 on Linux and 6 on macOS and Burxt has no
-// conditional compilation. So a negative elapsed time is clamped to zero — a duration is never
-// negative, and the clock stepping is not something this can report usefully.
+// **It is a WALL clock, and this is no longer a hedge about what could happen — it happened.** Timing
+// a PBKDF2 sweep on this machine, the same benchmark at the same iteration count read:
+//
+//     210000 iterations: -234 ms          first run
+//     210000 iterations:  593 ms          second run, unchanged program
+//
+// A backwards step of roughly 0.8s landed inside a 0.6s measurement. It is NOT reproducible on demand:
+// 400,000 reads of the clock in a tight loop went backwards zero times, twice. **The rarity is the
+// hazard, not the reassurance** — a step needs to coincide with a window, and a window a visitor opens
+// thousands of times a day will eventually be the one it lands in. (This is WSL2 against a Windows host
+// clock; an NTP correction on a server is the same shape.)
+//
+// **What this does NOT threaten is the deadline, and that is worth stating because it is the part that
+// would matter.** Nothing here enforces a timeout by subtracting two clock readings. The kill is
+// `timeout <n>s docker wait`, and GNU `timeout` arms `CLOCK_MONOTONIC` itself — so the one number a
+// visitor could abuse is measured by a clock that cannot step. A monotonic clock is still genuinely
+// unavailable in Burxt (`CLOCK_MONOTONIC` is 1 on Linux and 6 on macOS, and there is no conditional
+// compilation), which is exactly why the enforcement was pushed out to a process that has one.
+//
+// So `ms` is a REPORTED duration and nothing reads it to make a decision. Which is what makes the old
+// behaviour wrong: it clamped a stepped clock to `0`, and `0ms` is a lie a reader cannot detect —
+// invoking a compiler in a container cannot take zero milliseconds, but a run record saying `0` looks
+// like a fast run rather than a broken measurement. `-1` says *the clock stepped and this duration is
+// unknown*, which is a fact, and the service renders it as JSON `null`.
 function elapsed_ms(from: Int, to: Int) -> Int {
     let span: Int = divide_floor(to - from, 1000);
     if span < 0 {
-        return 0;
+        return 0 - 1;
     }
     return span;
 }

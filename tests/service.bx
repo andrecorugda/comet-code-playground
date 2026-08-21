@@ -155,7 +155,10 @@ let x7: Int = check(tally,
 let quick_ready: Provisioned = provision(quick, scratch);
 let looping: Outcome = run_source(quick, quick_ready.reference,
     "let mutable i: Int = 0;\nwhile true \{ i += 1; \}\n");
-let x8: Int = check(tally, looping.timed_out && looping.ms < 30000,
+// `ms >= 0` is load-bearing rather than decorative: `elapsed_ms` answers `-1` when the wall clock
+// steps, and `-1 < 30000` is true — so without the lower bound this check would be satisfied by a
+// measurement that never happened.
+let x8: Int = check(tally, looping.timed_out && looping.ms >= 0 && looping.ms < 30000,
     "a program that never ends is killed at its deadline (" + to_string(looping.ms) + "ms)",
     "timed_out=" + to_string(looping.timed_out) + " ms=" + to_string(looping.ms)
         + " exit=" + to_string(looping.exit) + " " + looping.why);
