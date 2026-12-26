@@ -296,12 +296,23 @@ function type_text(mutable cdp: Cdp, text: String) -> Int allocates touches netw
     return 0;
 }
 
-// Empties the editor the way a person does: click in it, select all, delete.
-function clear_editor(mutable cdp: Cdp) -> Bool allocates touches network {
-    if !click(cdp, ".ed") { return false; }
-    let a: Int = key(cdp, "a", "KeyA", 65, "", 2, "\"selectAll\"");
-    let b: Int = key(cdp, "Delete", "Delete", 46, "", 0, "\"deleteForward\"");
-    return true;
+// Empties the editor the way a person does: click in it, select all, delete — and CONFIRMS it is empty,
+// trying again if not. In CI the first live check of the opening sample can repaint the editor between
+// the delete and the next key, putting the sample back (seen 2026-12-26: a typed error came back on
+// Ln 9, below the sample's lines, and the rerun passed). A person would just select and delete again.
+function clear_editor(mutable cdp: Cdp) -> Bool allocates touches network, clock {
+    let mutable tries: Int = 0;
+    while tries < 3 {
+        if !click(cdp, ".ed") { return false; }
+        let a: Int = key(cdp, "a", "KeyA", 65, "", 2, "\"selectAll\"");
+        let b: Int = key(cdp, "Delete", "Delete", 46, "", 0, "\"deleteForward\"");
+        if until(cdp, "document.querySelector('.ed').value === ''", 1500) {
+            let settled: Bool = until(cdp, "false", 300);
+            if look(cdp, "String(document.querySelector('.ed').value === '')") == "true" { return true; }
+        }
+        tries += 1;
+    }
+    return false;
 }
 
 // ---- the run ------------------------------------------------------------------------------------
@@ -628,7 +639,11 @@ let rv3: Bool = until(cdp, "document.querySelector('.ed').value.includes('requir
 let loosened: String = look(cdp, "document.querySelector('.ed').value.replace('    requires amount <= balance\\n', '')");
 let rv4: Bool = clear_editor(cdp);
 let rv5: Int = type_text(cdp, loosened);
-let flagged: Bool = until(cdp, "!!document.querySelector('.dock-tabs .tab-warn')", 10000);
+// Wait for the review of what was TYPED: while the editor was empty for a moment, its review (an empty
+// program, with `withdraw` REMOVED) is a real answer too, and an earlier version of this check read it.
+let flagged: Bool = until(cdp, "!!document.querySelector('.dock-tabs .tab-warn') && document.querySelector('.ed').value.includes('requires amount > $0.00')", 10000);
+let review_ready: Bool = click(cdp, "#tab-review")
+    && until(cdp, "(document.querySelector('.dock-body.review')?.innerText ?? '').includes('WEAKENED')", 10000);
 let rv6: Bool = click(cdp, "#tab-review");
 let review_said: String = look(cdp, "document.querySelector('.dock-body.review')?.innerText.replace(/\\s+/g, ' ') ?? ''");
 let c22: Int = check(tally, rv3 && flagged && contains(review_said, "WEAKENED") && contains(review_said, "withdraw")

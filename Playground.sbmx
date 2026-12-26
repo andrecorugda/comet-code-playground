@@ -1394,6 +1394,15 @@ pure function to_text(m: Model) -> String allocates {
     return json_render(json_object(f));
 }
 
+// A field that is ABSENT takes the fallback; one that is present keeps its value, even "". The source
+// fields used `or_default`, which treats "" as absent, so an editor the visitor had emptied became the
+// first sample again the next time the model was rebuilt from its state — under their cursor. The
+// browser test only passed because it typed faster than the rebuild; in CI it sometimes did not.
+pure function kept_or(v: Json, name: String, fallback: String) -> String allocates {
+    if jhas(v, name) { return jtext(v, name); }
+    return fallback;
+}
+
 pure function or_default(text: String, fallback: String) -> String {
     if len(text) == 0 { return fallback; }
     return text;
@@ -1411,9 +1420,9 @@ function from_text(text: String) -> Model allocates {
     if !known_lang(lang) { lang = "burxt"; }
     return Model {
         lang: lang,
-        src_burxt: or_default(jtext(v, "src_burxt"), first_sample("burxt").source),
-        src_bmx: or_default(jtext(v, "src_bmx"), first_sample("bmx").source),
-        src_star: or_default(jtext(v, "src_star"), first_sample("star").source),
+        src_burxt: kept_or(v, "src_burxt", first_sample("burxt").source),
+        src_bmx: kept_or(v, "src_bmx", first_sample("bmx").source),
+        src_star: kept_or(v, "src_star", first_sample("star").source),
         bindings: jtext(v, "bindings"),
         ws: jtext(v, "ws"),
         rev: jint(v, "rev", 0),
@@ -1422,9 +1431,9 @@ function from_text(text: String) -> Model allocates {
         diags: diags_in(v, "diags"),
         check_ms: jint(v, "check_ms", 0),
         check_note: jtext(v, "check_note"),
-        base_burxt: or_default(jtext(v, "base_burxt"), first_sample("burxt").source),
-        base_bmx: or_default(jtext(v, "base_bmx"), first_sample("bmx").source),
-        base_star: or_default(jtext(v, "base_star"), first_sample("star").source),
+        base_burxt: kept_or(v, "base_burxt", first_sample("burxt").source),
+        base_bmx: kept_or(v, "base_bmx", first_sample("bmx").source),
+        base_star: kept_or(v, "base_star", first_sample("star").source),
         rv_verdict: jtext(v, "rv_verdict"),
         rv_against: jtext(v, "rv_against"),
         rv_summary: jtext(v, "rv_summary"),
@@ -1566,7 +1575,7 @@ pure function review_tab_class(m: Model) -> String allocates {
 
 pure function review_headline(m: Model) -> String allocates {
     if m.rv_verdict == "weakened" { return "A promise was weakened. This is the change that passes every test, so it is named here."; }
-    if m.rv_verdict == "changed" { return "A signature changed: code that called the old one will not compile."; }
+    if m.rv_verdict == "changed" { return "Something callers used changed or is gone: code that used it will not compile."; }
     if m.rv_verdict == "safe" { return "Every promise still holds. The changes only add or ask more."; }
     if m.rv_verdict == "unchanged" { return "Every promise still holds: whatever moved, the code guarantees what it did."; }
     if m.rv_verdict == "waiting" { return "Waiting for code that checks clean."; }
@@ -1581,8 +1590,8 @@ pure function review_rows(m: Model) -> [ReviewRow] allocates {
     let mutable i: Int = 0;
     for x in m.rv_items {
         let mutable cls: String = "rv";
-        if x.kind == "WEAKENED" || x.kind == "REMOVED" { cls = "rv bad"; }
-        else if x.kind == "CHANGED" { cls = "rv warn"; }
+        if x.kind == "WEAKENED" { cls = "rv bad"; }
+        else if x.kind == "CHANGED" || x.kind == "REMOVED" { cls = "rv warn"; }
         else { cls = "rv good"; }
         let a: Int = push(out, ReviewRow { key: to_string(i), cls: cls, kind: x.kind, item: x.item, detail: x.detail });
         i += 1;

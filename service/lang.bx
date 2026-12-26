@@ -652,7 +652,7 @@ pure function changes_json(changes: [Change]) -> String allocates {
     return "[" + string_join(parts, ",") + "]";
 }
 
-// `verdict` is "weakened" (any WEAKENED or REMOVED), "changed" (any CHANGED), "safe" (only STRICTER or
+// `verdict` is "weakened" (any WEAKENED), "changed" (any CHANGED or REMOVED), "safe" (only STRICTER or
 // ADDED), "unchanged", "waiting" (the code does not check clean yet), "none" (nothing to compare with)
 // or "unavailable" (the comparison itself could not be made, and `summary` says why).
 pure function review_result(verdict: String, changes: [Change], summary: String, against: String) -> String
@@ -666,10 +666,12 @@ pure function verdict_of(changes: [Change]) -> String {
     let mutable i: Int = 0;
     while i < len(changes) {
         let k: String = changes[i].kind;
-        if k == "WEAKENED" || k == "REMOVED" {
+        if k == "WEAKENED" {
             return "weakened";
         }
-        if k == "CHANGED" {
+        // REMOVED is not weakening, as `burxt review` itself says: a caller of something removed fails
+        // to compile, loudly. Only a promise that disappears while everything still compiles is.
+        if k == "CHANGED" || k == "REMOVED" {
             verdict = "changed";
         } else if verdict == "unchanged" {
             verdict = "safe";
