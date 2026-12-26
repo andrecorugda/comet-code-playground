@@ -1164,6 +1164,33 @@ if up {
             && truth_of(field_of(parsed(cancelled_body), "done")) && contains(cancelled_body, "cancelled")
             && !truth_of(field_of(parsed(cancelled_body), "timed_out")),
             "DELETE /api/run/<id> stops a running sandbox run well before its 10 s deadline", clip(cancelled_body));
+        // A program that prints without end. Before the cap, `docker logs` handed back everything it
+        // printed in ten seconds and a worker read all of it: an authorised red-team run took one to
+        // 13.7 GB and the kernel killed it. Now a run's output is at most 1 MiB per stream, says so,
+        // and the server answers the next request.
+        let flooding: Reply = post(port, "/api/run", check_body("burxt",
+            "let line: String = \"flood flood flood flood flood flood flood flood flood flood\";\n"
+            + "while true \{ print(line); \}\n", ""), "10.5.5.7");
+        let flood_body: String = await_run(port, run_id_of(flooding.body), 60);
+        let flood_out: String = text_of(field_of(parsed(flood_body), "stdout"));
+        let x_f1: Int = check(tally, truth_of(field_of(parsed(flood_body), "done")) && len(flood_out) > 1000000
+            && len(flood_out) < 1048576 + 200 && contains(flood_out, "only part of it is shown"),
+            "a run that prints without end comes back with at most 1 MiB of output and says it was cut",
+            to_string(len(flood_out)) + " bytes, done=" + to_string(truth_of(field_of(parsed(flood_body), "done"))));
+        // A run that tries to write one 100 MB file into `/work`, which is a directory on the host.
+        // The cap is 64 MB per file (`--ulimit fsize`), so the write is refused or the program is
+        // stopped; either way the file never reaches 100 MB on the server's disk.
+        let filling: Reply = post(port, "/api/run", check_body("burxt",
+            "use \"std/files.bx\";\nuse \"std/string.bx\";\n"
+            + "let wrote: Bool = file_write(\"/work/fill.bin\", string_repeat(\"x\", 100000000));\n"
+            + "print(\"wrote \" + to_string(wrote));\n", ""), "10.5.5.8");
+        let fill_body: String = await_run(port, run_id_of(filling.body), 60);
+        let x_f3: Int = check(tally, truth_of(field_of(parsed(fill_body), "done"))
+            && !contains(text_of(field_of(parsed(fill_body), "stdout")), "wrote true"),
+            "a run cannot write a 100 MB file onto the server's disk (64 MB per file)", clip(fill_body));
+        let after_flood: Reply = get(port, "/api/status");
+        let x_f2: Int = check(tally, after_flood.status == 200, "…and the server still answers after it",
+            to_string(after_flood.status));
     } else {
         let s1: Int = skip(tally, "a Burxt run in the sandbox", "docker is not running or burxt is not provisioned");
     }

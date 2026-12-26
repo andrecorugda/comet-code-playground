@@ -73,6 +73,24 @@ Chrome. The `sudo cp` into `/usr/local` was not run on this machine.)*
 
 ## 4. The `comet` user, and docker
 
+**Give comet's data its own fixed-size filesystem first.** Everything comet writes lives under
+`/var/lib/comet`: workspaces, uploaded images, runs, and every run's scratch directory (the unit sets
+`TMPDIR=/var/lib/comet/tmp`). A run's `/work` is a host directory, and Docker cannot cap the size of a
+bind mount. comet caps each FILE a run writes at 64 MB (`--ulimit fsize`), but many files are bounded
+only by the 10 s deadline and the disk's speed. On its own 10 GB filesystem, the worst a visitor can do
+is fill comet's directory until the next cleanup. The system disk, journald and Docker are unaffected.
+A loop-mounted file is enough, and needs no second disk:
+
+```sh
+sudo fallocate -l 10G /var/lib/comet.img                                           # [not run here]
+sudo mkfs.ext4 -q -m 0 /var/lib/comet.img                                          # [not run here]
+sudo install -d /var/lib/comet                                                     # [not run here]
+echo '/var/lib/comet.img /var/lib/comet ext4 loop,nodev,nosuid 0 2' | sudo tee -a /etc/fstab   # [not run here]
+sudo mount /var/lib/comet && df -h /var/lib/comet                                  # [not run here]
+```
+
+Then the user, and the directories on that filesystem:
+
 ```sh
 sudo useradd --system --home-dir /var/lib/comet --shell /usr/sbin/nologin comet   # [not run here]
 sudo usermod -aG docker comet                                                      # [not run here]
@@ -272,6 +290,10 @@ Burxt itself, repeat step 3 and then rebuild comet.
 | image size, images per workspace | 2 MiB, 20 | `ASSET_MAX_BYTES`, `ASSET_MAX_COUNT`, `service/store.bx` |
 | run time | 10 s Burxt, 60 s star build | `timeout_ms` in `environments/*.json` |
 | sandbox memory, processes | 2 GiB per vCPU, 128 | `vcpus` in `environments/*.json`; `service/sandbox.bx` |
+| a run's output handed back | 1 MiB per stream, then a note saying it was cut | `OUTPUT_MAX_BYTES`, `service/sandbox.bx` |
+| a run's output Docker keeps on disk | 8 MB per run | `RUN_LOG_MAX`, `service/sandbox.bx` |
+| any single file a run writes | 64 MB | `RUN_FILE_MAX_BYTES`, `service/sandbox.bx` |
+| everything comet stores | the size of its own filesystem (10 GB in step 4) | `fallocate` in step 4 |
 | request head arriving / TLS handshake | 5 s each | `read_request`, `HANDSHAKE_SECONDS`, `service/comet.bx` |
 | runs and unused workspaces kept | 24 hours | `cleanup`, `service/store.bx` |
 

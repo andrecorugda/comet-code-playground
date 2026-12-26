@@ -371,12 +371,8 @@ function timed(command: String, scratch: String) -> Timed allocates touches comm
     }
     let mutable stdout_text: String = "";
     let mutable stderr_text: String = "";
-    if file_exists(out_path) {
-        stdout_text = file_read(out_path);
-    }
-    if file_exists(err_path) {
-        stderr_text = file_read(err_path);
-    }
+    stdout_text = read_capped(out_path, "output");
+    stderr_text = read_capped(err_path, "error output");
     return Timed { exit: exit_code, ms: ms, stdout: stdout_text, stderr: stderr_text };
 }
 
@@ -553,6 +549,42 @@ function provision(d: Declaration, scratch: String) -> Provisioned
 // `timeout` sits OUTSIDE whatever the backend does, because a sandbox that ignores its own limit still
 // has to die. Exit 124 is `timeout`'s way of saying it did the killing, which is why that code is read
 // as a deadline rather than as the program's answer.
+// How much of each output stream a run may hand back, and how much Docker may keep on disk for it.
+//
+// **Without these one visitor took a worker to 13.7 GB and the kernel killed it** (2026-12-26, an
+// authorised red-team run against a local comet). `docker logs` returned everything the program
+// printed — a `while true` loop prints gigabytes inside a ten-second deadline — and `file_read` put
+// all of it in memory. Docker's own log had no size limit either, so the same loop also filled the
+// disk. Docker now keeps at most `RUN_LOG_MAX` per container, and `read_capped` reads at most
+// `OUTPUT_MAX_BYTES` of each stream, so no run's output costs more than a few megabytes.
+const OUTPUT_MAX_BYTES: Int = 1048576;
+const RUN_LOG_MAX: String = "8m";
+// The largest single file a run may write. `/work` is a directory on the HOST, and Docker cannot cap
+// a bind mount's size, so without this one `file_write` of a few gigabytes inside the ten-second
+// deadline fills the server's disk. A compiled program or a wasm page is a few MB; 64 MB is far above
+// any honest output. What it does not bound is MANY files — that is bounded only by the deadline and
+// the disk's speed, which is why deploy/README.md puts the data directory on its own filesystem.
+const RUN_FILE_MAX_BYTES: Int = 67108864;
+
+// At most `OUTPUT_MAX_BYTES` of a file, saying so when there was more. `head` reads one byte past
+// the limit, so a program that printed exactly the limit is not reported as cut — and the file is
+// never loaded whole, however large it is.
+function read_capped(path: String, what: String) -> String touches commands, files, input {
+    if !file_exists(path) {
+        return "";
+    }
+    let head: Capture = os_capture_status("head -c " + to_string(OUTPUT_MAX_BYTES + 1) + " "
+        + quoted(path));
+    if len(head.output) <= OUTPUT_MAX_BYTES {
+        return head.output;
+    }
+    // Not "the first megabyte": past `RUN_LOG_MAX` Docker keeps the NEWEST part of a log, so which
+    // part survives depends on how much was printed. The note says only what is certainly true.
+    return substring(head.output, 0, OUTPUT_MAX_BYTES) + "\n… this program printed more "
+        + what + " than comet keeps (" + to_string(divide_floor(OUTPUT_MAX_BYTES, 1048576))
+        + " MB), so only part of it is shown.\n";
+}
+
 function run_docker(d: Declaration, reference: String, work: String, scratch: String, assets: String)
         -> Outcome allocates touches commands, files, input, clock {
     let seconds: Int = seconds_for(d.timeout_ms);
@@ -595,6 +627,8 @@ function run_docker(d: Declaration, reference: String, work: String, scratch: St
         + " --tmpfs /tmp:rw,exec,size=64m"
         + " --memory " + to_string(memory) + "m --cpus " + to_string(d.vcpus)
         + " --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges" + user
+        + " --log-driver json-file --log-opt max-size=" + RUN_LOG_MAX + " --log-opt max-file=1"
+        + " --ulimit fsize=" + to_string(RUN_FILE_MAX_BYTES) + ":" + to_string(RUN_FILE_MAX_BYTES)
         + " -v " + quoted(work) + ":/work" + mount + " -w /work "
         + quoted(reference) + " " + joined(d.argv) + " >/dev/null 2>&1; "
         + "to=0; timeout " + to_string(seconds) + "s docker wait " + quoted(name)
@@ -622,12 +656,8 @@ function run_docker(d: Declaration, reference: String, work: String, scratch: St
     }
     let mutable stdout_text: String = "";
     let mutable stderr_text: String = "";
-    if file_exists(out_path) {
-        stdout_text = file_read(out_path);
-    }
-    if file_exists(err_path) {
-        stderr_text = file_read(err_path);
-    }
+    stdout_text = read_capped(out_path, "output");
+    stderr_text = read_capped(err_path, "error output");
     let mutable why: String = "";
     if killed {
         why = "killed at the " + to_string(seconds) + "s deadline";
