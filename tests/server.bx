@@ -691,6 +691,73 @@ if up {
         "a star `===bx` import outside std/ is refused before the compiler sees it", clip(star_import.body));
 
     print("");
+    print("reviews: every clean check says what it changed about what the code promises");
+    // The case the review exists for: a `requires` deleted, which every test that relied on it to fail
+    // now passes. The edited program checks clean; only the review can say what was lost.
+    let guarded: String = "function withdraw(amount: Int) -> Int\n        requires amount >= 1\n        \{\n    return amount;\n\}\nprint(to_string(withdraw(5)));\n";
+    let unguarded: String = "function withdraw(amount: Int) -> Int \{\n    return amount;\n\}\nprint(to_string(withdraw(5)));\n";
+    let weakened: Reply = post(port, "/api/check", check_body("burxt", unguarded, ",\"baseline\":" + json_string(guarded)), "10.0.0.2");
+    let rv1: Json = field_of(parsed(weakened.body), "review");
+    let rc1: [Json] = list_of(field_of(rv1, "changes"));
+    let mutable rc1_kind: String = "";
+    let mutable rc1_item: String = "";
+    let mutable rc1_detail: String = "";
+    if len(rc1) > 0 {
+        rc1_kind = text_of(field_of(rc1[0], "kind"));
+        rc1_item = text_of(field_of(rc1[0], "item"));
+        rc1_detail = text_of(field_of(rc1[0], "detail"));
+    }
+    let r1: Int = check(tally, truth_of(field_of(parsed(weakened.body), "ok"))
+        && text_of(field_of(rv1, "verdict")) == "weakened" && rc1_kind == "WEAKENED" && rc1_item == "withdraw"
+        && contains(rc1_detail, "requires amount >= 1"),
+        "burxt: a deleted `requires` checks clean, and the review names it WEAKENED on `withdraw`", clip(weakened.body));
+    let stricter: Reply = post(port, "/api/check", check_body("burxt", guarded, ",\"baseline\":" + json_string(unguarded)), "10.0.0.2");
+    let r2: Int = check(tally, text_of(field_of(field_of(parsed(stricter.body), "review"), "verdict")) == "safe",
+        "burxt: adding the `requires` back is safe (STRICTER)", clip(stricter.body));
+    let respaced: Reply = post(port, "/api/check", check_body("burxt", guarded + "\n\n", ",\"baseline\":" + json_string(guarded)), "10.0.0.2");
+    let r3: Int = check(tally, text_of(field_of(field_of(parsed(respaced.body), "review"), "verdict")) == "unchanged",
+        "burxt: a change that moves only text keeps every promise (unchanged)", clip(respaced.body));
+    let broken_now: Reply = post(port, "/api/check", check_body("burxt", "let x: Int = \"no\";\n", ",\"baseline\":" + json_string(guarded)), "10.0.0.2");
+    let r4: Int = check(tally, text_of(field_of(field_of(parsed(broken_now.body), "review"), "verdict")) == "waiting",
+        "burxt: code that does not check clean is not reviewed yet (waiting)", clip(broken_now.body));
+    let sneaky_base: Reply = post(port, "/api/check", check_body("burxt", guarded, ",\"baseline\":" + json_string("use \"" + canary_path + "\";\nprint(1);\n")), "10.0.0.2");
+    let r5: Int = check(tally, !contains(sneaky_base.body, "CANARY")
+        && text_of(field_of(field_of(parsed(sneaky_base.body), "review"), "verdict")) == "none",
+        "burxt: a baseline that imports outside std/ is not read either", clip(sneaky_base.body));
+
+    let doc_before: String = "# Receipt\n\nHello \{\{ name \}\}, your total is \{\{ total \}\}.\n";
+    let doc_after: String = "# Receipt\n\nHello \{\{ name \}\}, thank you. \{\{ date \}\}\n";
+    let doc_reply: Reply = post(port, "/api/check", check_body("bmx", doc_after, ",\"baseline\":" + json_string(doc_before)), "10.0.0.2");
+    let rv6: Json = field_of(parsed(doc_reply.body), "review");
+    let r6: Int = check(tally, text_of(field_of(rv6, "verdict")) == "weakened"
+        && contains(json_render(field_of(rv6, "changes")), "WEAKENED") && contains(json_render(field_of(rv6, "changes")), "total")
+        && contains(json_render(field_of(rv6, "changes")), "STRICTER") && contains(json_render(field_of(rv6, "changes")), "date"),
+        "bmx: a value no longer shown is WEAKENED, a new one every caller must send is STRICTER", clip(doc_reply.body));
+
+    let comp_before: String = "===bx\nclass Model \{ n: Int \}\nenum Msg \{ Up \}\npure function bump(n: Int) -> Int\n        requires n < 100\n        \{\n    return n + 1;\n\}\npure function update(msg: Msg, m: Model) -> Model \{ return Model \{ n: bump(m.n) \}; \}\n===\n\n:props: model: Model\n:!props:\n\nCount: \{\{ to_string(model.n) \}\}\n";
+    let comp_after: String = string_replace(comp_before, "        requires n < 100\n", "");
+    let comp_reply: Reply = post(port, "/api/check", check_body("star", comp_after, ",\"baseline\":" + json_string(comp_before)), "10.0.0.2");
+    let rv7: Json = field_of(parsed(comp_reply.body), "review");
+    let r7: Int = check(tally, truth_of(field_of(parsed(comp_reply.body), "ok"))
+        && text_of(field_of(rv7, "verdict")) == "weakened" && contains(json_render(field_of(rv7, "changes")), "bump"),
+        "star: a `requires` deleted from a component's `===bx` is WEAKENED, as in a Burxt file", clip(comp_reply.body));
+    let comp_text: Reply = post(port, "/api/check", check_body("star", string_replace(comp_before, "Count:", "Total so far:"), ",\"baseline\":" + json_string(comp_before)), "10.0.0.2");
+    let r8: Int = check(tally, text_of(field_of(field_of(parsed(comp_text.body), "review"), "verdict")) == "unchanged",
+        "star: changing only a component's words keeps every promise (unchanged)", clip(comp_text.body));
+
+    // Without a baseline, the workspace's last clean version is the baseline: an agent's edit is reviewed
+    // against what the visitor last had working, without either of them asking.
+    let made_rv: Reply = post(port, "/api/workspace", "", "");
+    let ws_rv: String = text_of(field_of(parsed(made_rv.body), "id"));
+    let first_clean: Reply = post(port, "/api/check", check_body("burxt", guarded, ",\"workspace\":" + json_string(ws_rv)), "10.0.0.2");
+    let r9: Int = check(tally, text_of(field_of(field_of(parsed(first_clean.body), "review"), "verdict")) == "none",
+        "a workspace's first clean check has nothing to compare with (none)", clip(first_clean.body));
+    let agent_edit: Reply = mcp_tool(port, ws_rv, "check", "\{\"language\":\"burxt\",\"source\":" + json_string(unguarded) + "\}", "10.0.0.2");
+    let r10: Int = check(tally, contains(agent_edit.body, "WEAKENED") && contains(agent_edit.body, "withdraw")
+        && contains(agent_edit.body, "last version that checked clean"),
+        "an agent's check is reviewed against the visitor's last clean version, and says WEAKENED", clip(agent_edit.body));
+
+    print("");
     print("the live feed");
     let feed: Reply = get(port, "/api/workspace/" + ws + "/events?after=0");
     let events: [Json] = list_of(field_of(parsed(feed.body), "events"));

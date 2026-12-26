@@ -35,6 +35,15 @@ class Model {
     diags: [Diag],
     check_ms: Int,
     check_note: String,
+    // What each language's code is reviewed against: the sample it was opened from. Every clean check
+    // comes back with a review of the editor against it, shown in "What changed".
+    base_burxt: String,
+    base_bmx: String,
+    base_star: String,
+    rv_verdict: String,
+    rv_against: String,
+    rv_summary: String,
+    rv_items: [Finding],
     // `idle`, `starting`, `running`, `done`, `stopped`, `failed`.
     run: String,
     run_id: String,
@@ -189,6 +198,20 @@ pure function with_source(m: Model, lang: String, text: String) -> Model {
     return n;
 }
 
+pure function base_of(m: Model) -> String {
+    if m.lang == "bmx" { return m.base_bmx; }
+    if m.lang == "star" { return m.base_star; }
+    return m.base_burxt;
+}
+
+pure function with_base(m: Model, lang: String, text: String) -> Model {
+    let mutable n: Model = m;
+    if lang == "bmx" { n.base_bmx = text; }
+    else if lang == "star" { n.base_star = text; }
+    else { n.base_burxt = text; }
+    return n;
+}
+
 pure function lang_label(lang: String) -> String {
     if lang == "bmx" { return "BMX"; }
     if lang == "star" { return "star"; }
@@ -308,6 +331,8 @@ pure function switched(m: Model, lang: String) -> Model allocates {
     n.lang = lang;
     n.diags = [];
     n.check_note = "";
+    n.rv_verdict = "";
+    n.rv_items = [];
     n.pane = default_pane(lang);
     n.agent_note = "";
     n.opened = "";
@@ -319,6 +344,9 @@ pure function opened_code(m: Model, lang: String, source: String, values: String
     let mutable n: Model = switched(m, lang);
     if m.lang == lang { n = cleared_run(edited(m)); n.diags = []; n.agent_note = ""; }
     n = with_source(n, lang, source);
+    n = with_base(n, lang, source);
+    n.rv_verdict = "";
+    n.rv_items = [];
     if lang == "bmx" { n.bindings = values; }
     n.opened = name;
     n.sheet = "";
@@ -686,6 +714,9 @@ pure function saved_text(m: Model) -> String allocates {
     let o: Int = push(f, json_field("opened", json_text(m.opened)));
     let p: Int = push(f, json_field("welcomed", json_truth(m.welcomed)));
     let q: Int = push(f, json_field("keys", json_text(m.keys)));
+    let r: Int = push(f, json_field("base_burxt", json_text(m.base_burxt)));
+    let s: Int = push(f, json_field("base_bmx", json_text(m.base_bmx)));
+    let t: Int = push(f, json_field("base_star", json_text(m.base_star)));
     return json_render(json_object(f));
 }
 
@@ -705,6 +736,9 @@ function with_saved(m: Model, text: String) -> Model allocates {
             if jhas(v, "src_bmx") { n.src_bmx = string_replace(jtext(v, "src_bmx"), "\r", ""); }
             if jhas(v, "src_star") { n.src_star = string_replace(jtext(v, "src_star"), "\r", ""); }
             if jhas(v, "bindings") { n.bindings = jtext(v, "bindings"); }
+            if jhas(v, "base_burxt") { n.base_burxt = jtext(v, "base_burxt"); }
+            if jhas(v, "base_bmx") { n.base_bmx = jtext(v, "base_bmx"); }
+            if jhas(v, "base_star") { n.base_star = jtext(v, "base_star"); }
             n.ws = jtext(v, "ws");
             let theme: String = jtext(v, "theme");
             if theme == "light" || theme == "dark" || theme == "system" { n.theme = theme; }
@@ -732,7 +766,8 @@ function persist(m: Model, mutable out: [StarCmd]) -> Int allocates {
 
 function check_now(m: Model, mutable out: [StarCmd]) -> Int allocates {
     let body: String = request_body(m.lang, source_of(m), m.bindings, m.ws);
-    let a: Int = push(out, StarCmd.Send(t_check(m.rev), "/api/check", body));
+    let asked: String = check_request(m.lang, source_of(m), m.bindings, m.ws, base_of(m));
+    let a: Int = push(out, StarCmd.Send(t_check(m.rev), "/api/check", asked));
     if m.lang == "bmx" {
         let b: Int = push(out, StarCmd.Send(t_live_started(), "/api/run", body));
     }
@@ -1011,6 +1046,15 @@ function arrived(tag: Int, value: String, m: Model) -> Model allocates {
                     n.check_note = "";
                     n.diags = diags_in(v, "diagnostics");
                     n.check_ms = jint(v, "ms", 0);
+                    match jobject(v, "review") {
+                        Some(r) => {
+                            n.rv_verdict = jtext(r, "verdict");
+                            n.rv_against = jtext(r, "against");
+                            n.rv_summary = jtext(r, "summary");
+                            n.rv_items = findings_in(r, "changes");
+                        }
+                        None => { n.rv_verdict = ""; n.rv_items = []; }
+                    }
                 }
             }
         }
@@ -1340,6 +1384,13 @@ pure function to_text(m: Model) -> String allocates {
     let h3: Int = push(f, json_field("upload_go", json_int(m.upload_go)));
     let h4: Int = push(f, json_field("inserting", json_text(m.inserting)));
     let h5: Int = push(f, json_field("caret", json_int(m.caret)));
+    let h6: Int = push(f, json_field("base_burxt", json_text(m.base_burxt)));
+    let h7: Int = push(f, json_field("base_bmx", json_text(m.base_bmx)));
+    let h8: Int = push(f, json_field("base_star", json_text(m.base_star)));
+    let h9: Int = push(f, json_field("rv_verdict", json_text(m.rv_verdict)));
+    let i1: Int = push(f, json_field("rv_against", json_text(m.rv_against)));
+    let i2: Int = push(f, json_field("rv_summary", json_text(m.rv_summary)));
+    let i3: Int = push(f, json_field("rv_items", findings_json(m.rv_items)));
     return json_render(json_object(f));
 }
 
@@ -1371,6 +1422,13 @@ function from_text(text: String) -> Model allocates {
         diags: diags_in(v, "diags"),
         check_ms: jint(v, "check_ms", 0),
         check_note: jtext(v, "check_note"),
+        base_burxt: or_default(jtext(v, "base_burxt"), first_sample("burxt").source),
+        base_bmx: or_default(jtext(v, "base_bmx"), first_sample("bmx").source),
+        base_star: or_default(jtext(v, "base_star"), first_sample("star").source),
+        rv_verdict: jtext(v, "rv_verdict"),
+        rv_against: jtext(v, "rv_against"),
+        rv_summary: jtext(v, "rv_summary"),
+        rv_items: findings_in(v, "rv_items"),
         run: or_default(jtext(v, "run"), "idle"),
         run_id: jtext(v, "run_id"),
         run_lang: jtext(v, "run_lang"),
@@ -1492,6 +1550,44 @@ pure function problem_tab(m: Model) -> String allocates {
     let n: Int = len(m.diags);
     if n == 0 { return "Problems"; }
     return "Problems · " + to_string(n);
+}
+
+// "What changed": the review of the editor against the sample it was opened from.
+pure function review_tab(m: Model) -> String allocates {
+    if m.rv_verdict == "weakened" { return "What changed · weakened"; }
+    if len(m.rv_items) > 0 { return "What changed · " + to_string(len(m.rv_items)); }
+    return "What changed";
+}
+
+pure function review_tab_class(m: Model) -> String allocates {
+    if m.rv_verdict == "weakened" { return on(m.bottom == "review", "tab") + " tab-warn"; }
+    return on(m.bottom == "review", "tab");
+}
+
+pure function review_headline(m: Model) -> String allocates {
+    if m.rv_verdict == "weakened" { return "A promise was weakened. This is the change that passes every test, so it is named here."; }
+    if m.rv_verdict == "changed" { return "A signature changed: code that called the old one will not compile."; }
+    if m.rv_verdict == "safe" { return "Every promise still holds. The changes only add or ask more."; }
+    if m.rv_verdict == "unchanged" { return "Every promise still holds: whatever moved, the code guarantees what it did."; }
+    if m.rv_verdict == "waiting" { return "Waiting for code that checks clean."; }
+    if m.rv_verdict == "unavailable" { return "The review could not run this time."; }
+    return "Open a sample and edit it: this shows what your change does to what the code promises.";
+}
+
+class ReviewRow { key: String, cls: String, kind: String, item: String, detail: String }
+
+pure function review_rows(m: Model) -> [ReviewRow] allocates {
+    let mutable out: [ReviewRow] = [];
+    let mutable i: Int = 0;
+    for x in m.rv_items {
+        let mutable cls: String = "rv";
+        if x.kind == "WEAKENED" || x.kind == "REMOVED" { cls = "rv bad"; }
+        else if x.kind == "CHANGED" { cls = "rv warn"; }
+        else { cls = "rv good"; }
+        let a: Int = push(out, ReviewRow { key: to_string(i), cls: cls, kind: x.kind, item: x.item, detail: x.detail });
+        i += 1;
+    }
+    return out;
 }
 
 pure function assets_tab(m: Model) -> String allocates {
@@ -1718,9 +1814,27 @@ pure function filebar_name(m: Model) -> String allocates {
         :!div:
         :div: class=dock
             :div: class=dock-tabs role=tablist
-                :button: class={{ on(model.bottom == "problems", "tab") }} role=tab child={problem_tab(model)} on:click=Msg.Bottom("problems") :!button:
-                :button: class={{ on(model.bottom == "assets", "tab") }} role=tab child={assets_tab(model)} on:click=Msg.Bottom("assets") :!button:
+                :button: id=tab-problems class={{ on(model.bottom == "problems", "tab") }} role=tab child={problem_tab(model)} on:click=Msg.Bottom("problems") :!button:
+                :button: id=tab-review class={{ review_tab_class(model) }} role=tab child={review_tab(model)} on:click=Msg.Bottom("review") :!button:
+                :button: id=tab-assets class={{ on(model.bottom == "assets", "tab") }} role=tab child={assets_tab(model)} on:click=Msg.Bottom("assets") :!button:
             :!div:
+            :if: model.bottom == "review"
+                :div: class="dock-body review"
+                    :p: class=rv-head child={review_headline(model)} :!p:
+                    :ul: class=rvs
+                        :for: r in review_rows(model) key r.key
+                            :li: class={{ r.cls }}
+                                :span: class=rv-kind child={r.kind} :!span:
+                                :code: class=rv-item child={r.item} :!code:
+                                :span: class=rv-detail child={r.detail} :!span:
+                            :!li:
+                        :!for:
+                    :!ul:
+                    :if: len(model.rv_against) > 0 && len(model.rv_items) > 0
+                        :p: class=rv-note child={model.rv_summary + " Compared with " + model.rv_against + "."} :!p:
+                    :!if:
+                :!div:
+            :!if:
             :if: model.bottom == "problems"
                 :div: class=dock-body
                     :if: len(model.check_note) > 0

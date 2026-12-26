@@ -518,7 +518,7 @@ let png: [Int] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 
     255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
 let picture: String = scratch + "/Test Picture.png";
 let wrote: Int = file_write(picture, from_bytes(png));
-let a1: Bool = click(cdp, ".dock-tabs .tab:nth-child(2)");
+let a1: Bool = click(cdp, "#tab-assets");   // by name: a new tab must not move what a test clicks
 let a2: Bool = until(cdp, "!!document.querySelector('.pick')", 2000);
 // The one step that is not a click: a headless browser has no file dialog to click in. This is the
 // protocol's own "the person chose this file", which fires the same `change` a real pick does.
@@ -545,7 +545,7 @@ let c14: Int = check(tally, i5 && inserted && look(cdp, "document.activeElement 
     "clicking an image inserts its reference at the caret, and the caret stays in the code",
     "line 1 is " + look(cdp, "JSON.stringify(document.querySelector('.ed').value.split('\\n')[0])"));
 
-let a3: Bool = click(cdp, ".dock-tabs .tab:nth-child(2)");
+let a3: Bool = click(cdp, "#tab-assets");
 let hovered: String = centre(cdp, ".asset:not(.note)");
 let hov: Int = mouse(cdp, "mouseMoved", xy(hovered, 0), xy(hovered, 1), 0);
 let d1: Bool = click(cdp, ".asset:not(.note) .del");
@@ -618,6 +618,24 @@ let kept_blank: Bool = until(cdp, "document.querySelector('.ed').value === '\\n\
 let c21: Int = check(tally, kept_blank, "code that begins with two blank lines keeps both",
     "the editor holds " + look(cdp, "JSON.stringify(document.querySelector('.ed').value)"));
 
+// ---- 14. What changed: deleting a contract still compiles, and the review says what was lost ------
+// The sample that teaches `requires`, typed back with one of its two contracts gone. It checks clean —
+// that is the point — so only the review can tell the visitor what their edit gave up.
+let rv1: Bool = click(cdp, ".tools .btn.ghost");
+let rv2: Bool = until(cdp, "!!document.querySelector('.sheet.samples .ex')", 2000)
+    && click(cdp, ".ex-col:first-child .ex:nth-of-type(5)");
+let rv3: Bool = until(cdp, "document.querySelector('.ed').value.includes('requires amount <= balance')", 3000);
+let loosened: String = look(cdp, "document.querySelector('.ed').value.replace('    requires amount <= balance\\n', '')");
+let rv4: Bool = clear_editor(cdp);
+let rv5: Int = type_text(cdp, loosened);
+let flagged: Bool = until(cdp, "!!document.querySelector('.dock-tabs .tab-warn')", 10000);
+let rv6: Bool = click(cdp, "#tab-review");
+let review_said: String = look(cdp, "document.querySelector('.dock-body.review')?.innerText.replace(/\\s+/g, ' ') ?? ''");
+let c22: Int = check(tally, rv3 && flagged && contains(review_said, "WEAKENED") && contains(review_said, "withdraw")
+    && contains(review_said, "requires amount <= balance"),
+    "deleting a `requires` from a sample turns What changed red and names the lost contract",
+    "sample open: " + to_string(rv3) + ", tab flagged: " + to_string(flagged) + ", review says: " + review_said);
+
 let x: Int = stop(server_pid, chrome_pid);
 let tidy: Capture = os_capture_status("rm -rf " + file_quote(scratch));
 
@@ -635,8 +653,8 @@ if tally.broken > 0 {
     print(to_string(tally.broken) + " of " + to_string(tally.ran) + " things wrong in the browser");
     exit(1);
 }
-if tally.ran != 21 {
-    print("only " + to_string(tally.ran) + " of 21 checks ran");
+if tally.ran != 22 {
+    print("only " + to_string(tally.ran) + " of 22 checks ran");
     exit(1);
 }
-print("21 checks in a real Chrome, by real clicks and keys: the playground works");
+print("22 checks in a real Chrome, by real clicks and keys: the playground works");

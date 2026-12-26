@@ -148,6 +148,11 @@ pure function mcp_source_schema() -> String allocates {
     return "\"source\":\{\"type\":\"string\",\"description\":\"The whole file, at most 64 KiB\"\}";
 }
 
+pure function mcp_baseline_schema() -> String allocates {
+    return "\"baseline\":\{\"type\":\"string\",\"description\":\"Optional: the version to review this one"
+        + " against, as a whole file. Without it, the last version that checked clean in this workspace\"\}";
+}
+
 pure function mcp_bindings_schema() -> String allocates {
     return "\"bindings\":\{\"type\":[\"object\",\"string\"],\"description\":\"BMX only: the values for the"
         + " document's \{\{ slots \}\}, as an object of strings, numbers, booleans or null (or that object"
@@ -175,8 +180,12 @@ pure function mcp_tools() -> String allocates {
         + mcp_tool("check", "Check code",
             "Compile-check a whole file without running it. Answers each problem as"
             + " `line:col–line:col severity: message` (1-based, end exclusive), then the raw JSON."
-            + " The visitor sees the check in their editor.",
-            lang + "," + source + "," + bindings, "\"language\",\"source\"", false) + ","
+            + " A clean check is also REVIEWED: what it changed about what the code promises (a lost"
+            + " `requires`, a new effect, a BMX value no longer shown), against `baseline` if given,"
+            + " otherwise the last version that checked clean here. The visitor sees the check in their"
+            + " editor.",
+            lang + "," + source + "," + bindings + "," + mcp_baseline_schema(), "\"language\",\"source\"",
+            false) + ","
         + mcp_tool("run", "Run code",
             "Run a whole file and wait for the result (up to about a minute). Burxt runs in a sandbox"
             + " with no network and a 10 s limit; BMX renders to HTML; a star component builds to an"
@@ -320,6 +329,30 @@ function mcp_guide(ctx: Context, workspace: String, args: Json) -> String
     }
 }
 
+// The review, for an agent to read: what this version changed about what the code promises.
+function mcp_review_text(review: Json) -> String allocates {
+    let verdict: String = text_of(field_of(review, "verdict"));
+    let summary: String = text_of(field_of(review, "summary"));
+    if verdict == "waiting" || verdict == "none" || len(verdict) == 0 {
+        return "";
+    }
+    let mutable text: String = "\nReview, against " + text_of(field_of(review, "against")) + ": " + verdict + "\n";
+    let changes: [Json] = mcp_list(field_of(review, "changes"));
+    let mutable i: Int = 0;
+    while i < len(changes) {
+        text += "  " + text_of(field_of(changes[i], "kind")) + "  " + text_of(field_of(changes[i], "item"))
+            + "  " + text_of(field_of(changes[i], "detail")) + "\n";
+        i += 1;
+    }
+    if len(summary) > 0 {
+        text += summary + "\n";
+    }
+    if verdict == "weakened" {
+        text += "A weakened promise is usually not what was asked for. Say so to the visitor, or put it back.\n";
+    }
+    return text;
+}
+
 function mcp_check(ctx: Context, request: HttpRequest, workspace: String, args: Json) -> String
         touches commands, files, input, clock, network {
     let code: McpCode = mcp_code_of(args);
@@ -331,8 +364,14 @@ function mcp_check(ctx: Context, request: HttpRequest, workspace: String, args: 
         return mcp_tool_text("too many checks from this address (120 a minute), try again in "
             + to_string(wait) + "s", true);
     }
+    let mutable baseline: String = "";
+    let mutable has_baseline: Bool = false;
+    if mcp_has(args, "baseline") {
+        baseline = text_of(field_of(args, "baseline"));
+        has_baseline = len(baseline) <= SOURCE_MAX_BYTES;
+    }
     let result: String = check_source(ctx.store, code.lang, code.source, code.bindings, code.has_bindings,
-        workspace, "agent");
+        workspace, "agent", baseline, has_baseline);
     let parsed: Json = mcp_json(result);
     let ds: [Json] = mcp_list(field_of(parsed, "diagnostics"));
     let ok: Bool = mcp_truth(field_of(parsed, "ok"));
@@ -343,7 +382,7 @@ function mcp_check(ctx: Context, request: HttpRequest, workspace: String, args: 
     } else {
         text = to_string(len(ds)) + " problem(s):\n" + mcp_diag_lines(ds);
     }
-    return mcp_tool_text(text + "\nRaw result: " + result, !ok);
+    return mcp_tool_text(text + mcp_review_text(field_of(parsed, "review")) + "\nRaw result: " + result, !ok);
 }
 
 function mcp_run(ctx: Context, request: HttpRequest, workspace: String, args: Json) -> String

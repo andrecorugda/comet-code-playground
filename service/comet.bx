@@ -413,7 +413,8 @@ class Asked {
     workspace: String,
 }
 
-// `{"lang", "source", "bindings"?, "workspace"?}`. `bindings` is JSON TEXT per the contract; an object
+// `{"lang", "source", "bindings"?, "workspace"?}` (and, for a check only, `"baseline"?`, read by
+// `api_check`: the source to review this one against). `bindings` is JSON TEXT per the contract; an object
 // is accepted too and rendered back to text, because refusing a caller for sending the JSON itself
 // instead of a string holding it would be pedantry nobody benefits from.
 function asked_of(body: String) -> Asked {
@@ -506,8 +507,23 @@ function api_check(ctx: Context, request: HttpRequest) -> HttpResponse
     if wait > 0 {
         return too_many("checks", "120 a minute", wait);
     }
+    let mutable baseline: String = "";
+    let mutable has_baseline: Bool = false;
+    match json_parse(request.body) {
+        Ok(value) => {
+            match field_of(value, "baseline") {
+                Text(t) => { baseline = t; has_baseline = len(t) <= SOURCE_MAX_BYTES; }
+                Null => { }
+                Truth(b) => { }
+                Number(n) => { }
+                List(items) => { }
+                Object(fields) => { }
+            }
+        }
+        Error(bad) => { }
+    }
     return json_answer(200, check_source(ctx.store, asked.lang, asked.source, asked.bindings,
-        asked.has_bindings, asked.workspace, "page"));
+        asked.has_bindings, asked.workspace, "page", baseline, has_baseline));
 }
 
 function api_run(ctx: Context, request: HttpRequest) -> HttpResponse

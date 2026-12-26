@@ -708,3 +708,20 @@ button.stat:hover { color: var(--ink); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001s !important; animation-iteration-count: 1 !important; transition-duration: .001s !important; }
 }
+
+/* ---- what changed: the review of the edit against its sample ------------------------------------ */
+
+.tab.tab-warn, .tab-warn { color: var(--bad); }
+.review .rv-head { margin: 6px 10px 8px; color: var(--ink-2); }
+.rvs { list-style: none; margin: 0; padding: 0; }
+.rv {
+  display: grid; grid-template-columns: 92px minmax(0, max-content) 1fr; gap: 12px; align-items: baseline;
+  padding: 7px 10px; border-radius: 8px; line-height: 1.45;
+}
+.rv .rv-kind { font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--ink-3); }
+.rv.bad .rv-kind { color: var(--bad); }
+.rv.warn .rv-kind { color: var(--warn); }
+.rv.good .rv-kind { color: var(--good); }
+.rv .rv-item { color: var(--ink); white-space: nowrap; }
+.rv .rv-detail { color: var(--ink-2); }
+.review .rv-note { margin: 8px 10px 0; font-size: 12px; color: var(--ink-3); }

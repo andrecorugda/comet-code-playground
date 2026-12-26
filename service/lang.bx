@@ -578,15 +578,278 @@ function check_only(lang: String, source: String, bindings: String, has_bindings
     return check_json(!has_error(ds), ms_since(started), ds);
 }
 
-// **What the page and an agent both call.** Judges `source` in `lang` and, when `workspace` names one
-// that exists, records the check as an Event `by` "page" or "agent". Answers the CheckResult JSON.
+// **What the page and an agent both call.** Judges `source` in `lang`, reviews it, and, when
+// `workspace` names one that exists, records the check as an Event `by` "page" or "agent". Answers the
+// CheckResult JSON, with its `review`.
+//
+// **Every check is also a review, in all three languages**, because the change that hurts is the one
+// that still compiles: a contract deleted to make a failing test pass checks clean. The review compares
+// `source` with `baseline` when the caller sends one (the page sends the sample the edit started from),
+// and otherwise with the last version of this language that checked clean in the workspace, so an
+// agent's edit is reviewed against what the visitor last had working without either of them asking.
+// A clean check then becomes that version.
 function check_source(store: Store, lang: String, source: String, bindings: String, has_bindings: Bool,
-        workspace: String, by: String) -> String touches commands, files, input, clock, network {
+        workspace: String, by: String, baseline: String, has_baseline: Bool) -> String
+        touches commands, files, input, clock, network {
     let result: String = check_only(lang, source, bindings, has_bindings);
-    if len(workspace) > 0 {
-        let n: Int = record_event(store, workspace, "check", lang, source, result, by);
+    let clean: Bool = string_starts_with(result, "\{\"ok\":true");
+    let mutable against: String = "";
+    let mutable base: String = baseline;
+    let mutable have: Bool = has_baseline;
+    if have {
+        against = "the version you started from";
+    } else if len(workspace) > 0 && workspace_exists(store, workspace) {
+        match file_read_maybe(baseline_path(store, workspace, lang)) {
+            Some(text) => { base = text; have = true; against = "the last version that checked clean"; }
+            None => { }
+        }
     }
-    return result;
+    let mutable review: String = review_result("none", [],
+        "Nothing to compare with yet: the review starts once there is a version to compare against.", "");
+    if !clean {
+        review = review_result("waiting", [], "The review waits for code that checks clean.", against);
+    } else if have {
+        review = review_source(lang, base, source, against);
+    }
+    let answer: String = substring(result, 0, len(result) - 1) + ",\"review\":" + review + "\}";
+    if len(workspace) > 0 {
+        let n: Int = record_event(store, workspace, "check", lang, source, answer, by);
+        if clean && workspace_exists(store, workspace) {
+            let kept: Bool = write_atomically(baseline_path(store, workspace, lang), source);
+        }
+    }
+    return answer;
+}
+
+// ---- review -------------------------------------------------------------------------------------
+//
+// What a change does to what the code PROMISES, in one vocabulary for all three languages — the words
+// `burxt review` uses:
+//
+//   WEAKENED  a promise is gone: a lost `requires`, an effect gained, `private` dropped. The dangerous
+//             kind, because it passes every test that the promise used to make fail.
+//   REMOVED   something callers could use is gone        CHANGED   its signature changed
+//   STRICTER  it now asks more of callers                ADDED     something new
+//
+//   burxt  `burxt review` itself, on the host, behind the same import allowlist, timeout and memory
+//          ceiling as a check.
+//   star   `burxt review` of the Burxt component each version generates, so a `requires` on a handler in
+//          the `===bx` section is reviewed exactly as it would be in a Burxt file.
+//   bmx    A document has no functions; its promise is the values it shows. A slot gained asks every
+//          caller for one more value (STRICTER — their old values now fail BMX-R002, loudly). A slot
+//          lost is WEAKENED: a value a caller still sends is silently no longer shown, and nothing fails.
+
+class Change { kind: String, item: String, detail: String }
+
+pure function changes_json(changes: [Change]) -> String allocates {
+    let mutable parts: [String] = [];
+    let mutable i: Int = 0;
+    while i < len(changes) {
+        let added: Int = push(parts, "\{\"kind\":" + q(changes[i].kind) + ",\"item\":" + q(changes[i].item)
+            + ",\"detail\":" + q(changes[i].detail) + "\}");
+        i += 1;
+    }
+    return "[" + string_join(parts, ",") + "]";
+}
+
+// `verdict` is "weakened" (any WEAKENED or REMOVED), "changed" (any CHANGED), "safe" (only STRICTER or
+// ADDED), "unchanged", "waiting" (the code does not check clean yet), "none" (nothing to compare with)
+// or "unavailable" (the comparison itself could not be made, and `summary` says why).
+pure function review_result(verdict: String, changes: [Change], summary: String, against: String) -> String
+        allocates {
+    return "\{\"verdict\":" + q(verdict) + ",\"against\":" + q(against) + ",\"changes\":"
+        + changes_json(changes) + ",\"summary\":" + q(summary) + "\}";
+}
+
+pure function verdict_of(changes: [Change]) -> String {
+    let mutable verdict: String = "unchanged";
+    let mutable i: Int = 0;
+    while i < len(changes) {
+        let k: String = changes[i].kind;
+        if k == "WEAKENED" || k == "REMOVED" {
+            return "weakened";
+        }
+        if k == "CHANGED" {
+            verdict = "changed";
+        } else if verdict == "unchanged" {
+            verdict = "safe";
+        }
+        i += 1;
+    }
+    return verdict;
+}
+
+pure function baseline_path(store: Store, workspace: String, lang: String) -> String allocates {
+    return workspace_dir(store, workspace) + "/clean-" + lang + ".txt";
+}
+
+pure function is_review_kind(word: String) -> Bool {
+    return word == "WEAKENED" || word == "STRICTER" || word == "ADDED" || word == "REMOVED"
+        || word == "CHANGED";
+}
+
+// `burxt review`'s lines, `KIND  item  detail`, and its closing summary. An item name has no spaces, so
+// the item is the second word and the detail is everything after it.
+pure function review_parsed(output: String, against: String) -> String allocates {
+    let lines: [String] = string_lines(output);
+    let mutable changes: [Change] = [];
+    let mutable summary: [String] = [];
+    let mutable i: Int = 0;
+    while i < len(lines) {
+        let line: String = string_trim(lines[i]);
+        let space: Int = string_find(line, " ");
+        if space > 0 && is_review_kind(substring(line, 0, space)) {
+            let rest: String = string_trim(substring(line, space, len(line) - space));
+            let gap: Int = string_find(rest, " ");
+            let mutable item: String = rest;
+            let mutable detail: String = "";
+            if gap > 0 {
+                item = substring(rest, 0, gap);
+                detail = string_trim(substring(rest, gap, len(rest) - gap));
+            }
+            let added: Int = push(changes, Change { kind: substring(line, 0, space), item: item,
+                detail: detail });
+        } else if len(line) > 0 {
+            let added: Int = push(summary, line);
+        }
+        i += 1;
+    }
+    return review_result(verdict_of(changes), changes, string_join(summary, " "), against);
+}
+
+// `burxt review before after`, for two Burxt sources that have both passed the import allowlist.
+function promise_review(before: String, after: String, against: String) -> String
+        touches commands, files, input, clock {
+    let none: [Change] = [];
+    match file_temp_directory("comet-review") {
+        None => {
+            return review_result("unavailable", none,
+                "the server could not make a private directory to compare in — try again", against);
+        }
+        Some(dir) => {
+            let a: Int = file_write(dir + "/before.bx", before);
+            let b: Int = file_write(dir + "/after.bx", after);
+            let ran: Capture = os_capture_status("cd " + quoted(dir) + " && ulimit -v "
+                + to_string(CHECK_MEMORY_KB) + " && exec timeout " + to_string(CHECK_SECONDS)
+                + " burxt review before.bx after.bx");
+            let g1: Bool = file_delete(dir + "/before.bx");
+            let g2: Bool = file_delete(dir + "/after.bx");
+            let g3: Bool = file_remove_directory(dir);
+            if ran.code == 124 {
+                return review_result("unavailable", none, "the review took longer than "
+                    + to_string(CHECK_SECONDS) + " s and was stopped", against);
+            }
+            if ran.code != 0 && ran.code != 1 {
+                let said: String = string_trim(ran.errors + " " + ran.output);
+                if string_contains(said, "before.bx") {
+                    return review_result("none", none, "The version to compare against does not compile,"
+                        + " so there is nothing to compare with.", against);
+                }
+                return review_result("unavailable", none, "the review could not compare these: " + said,
+                    against);
+            }
+            return review_parsed(ran.output, against);
+        }
+    }
+}
+
+// The distinct slot expressions of a BMX document, in order; None when it does not parse.
+function bmx_slot_names(source: String) -> Option<[String]> {
+    match bmx_parse(source) {
+        Error(e) => { return Option.None; }
+        Ok(blocks) => {
+            let mutable slots: [BmxSlot] = [];
+            let found: Int = slots_blocks(blocks, slots);
+            let mutable names: [String] = [];
+            let mutable i: Int = 0;
+            while i < len(slots) {
+                if !list_has(names, slots[i].expression) {
+                    let added: Int = push(names, slots[i].expression);
+                }
+                i += 1;
+            }
+            return Option.Some(names);
+        }
+    }
+}
+
+pure function list_has(xs: [String], x: String) -> Bool {
+    let mutable i: Int = 0;
+    while i < len(xs) {
+        if xs[i] == x {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+function bmx_review(before: String, after: String, against: String) -> String {
+    let none: [Change] = [];
+    let mutable was: [String] = [];
+    let mutable now: [String] = [];
+    match bmx_slot_names(before) {
+        None => {
+            return review_result("none", none, "The version to compare against does not parse, so there"
+                + " is nothing to compare with.", against);
+        }
+        Some(names) => { was = names; }
+    }
+    match bmx_slot_names(after) {
+        None => { return review_result("waiting", none, "The review waits for a document that parses.", against); }
+        Some(names) => { now = names; }
+    }
+    let mutable changes: [Change] = [];
+    let mutable i: Int = 0;
+    while i < len(was) {
+        if !list_has(now, was[i]) {
+            let added: Int = push(changes, Change { kind: "WEAKENED", item: "\{\{ " + was[i] + " \}\}",
+                detail: "no longer shown — a value a caller still sends for it is silently ignored" });
+        }
+        i += 1;
+    }
+    let mutable j: Int = 0;
+    while j < len(now) {
+        if !list_has(was, now[j]) {
+            let added: Int = push(changes, Change { kind: "STRICTER", item: "\{\{ " + now[j] + " \}\}",
+                detail: "a new value every caller must now supply" });
+        }
+        j += 1;
+    }
+    let verdict: String = verdict_of(changes);
+    let mutable summary: String = "No promise changed: the document shows exactly the values it showed before.";
+    if verdict == "weakened" {
+        summary = "The document stopped showing a value. Nothing fails when that happens, which is why it is named.";
+    } else if verdict != "unchanged" {
+        summary = "The document needs more values than before; a caller that sends the old ones gets BMX-R002.";
+    }
+    return review_result(verdict, changes, summary, against);
+}
+
+// The review of `after` against `before`, in `lang`. `after` has already checked clean.
+function review_source(lang: String, before: String, after: String, against: String) -> String
+        touches commands, files, input, clock {
+    let none: [Change] = [];
+    if before == after {
+        return review_result("unchanged", none, "Nothing changed.", against);
+    }
+    if lang == "bmx" {
+        return bmx_review(before, after, against);
+    }
+    if lang == "star" {
+        let was: Generated = star_generated(before);
+        let now: Generated = star_generated(after);
+        if !was.ok || len(import_refusals(was.code)) > 0 {
+            return review_result("none", none, "The version to compare against does not build, so there"
+                + " is nothing to compare with.", against);
+        }
+        return promise_review(was.code, now.code, against);
+    }
+    if len(import_refusals(before)) > 0 {
+        return review_result("none", none, "The version to compare against imports something other than"
+            + " the standard library, so it was not read.", against);
+    }
+    return promise_review(before, after, against);
 }
 
 // ---- runs ---------------------------------------------------------------------------------------
