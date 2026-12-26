@@ -1,9 +1,18 @@
 // comet — the playground's one server: the page, the API, the previews, on one port.
 //
-//     burxt build service/comet.bx -o comet
+//     burxt build service/comet.bx -o comet -lssl -lcrypto
 //     ./comet                          # http://localhost:3000, 16 workers, data in ./state
 //     ./comet --port 8080 --workers 4 --data /var/lib/comet --web web --sandboxes 4
 //     ./comet --provision              # build every environment's sandbox image, then exit
+//
+//     # -lssl -lcrypto because std/tls.bx binds OpenSSL. Needs Burxt 1.8.0 or later, the first
+//     # release that ships `tls_server_context`.
+//     ./comet --tls-cert /etc/letsencrypt/live/play.burxt-lang.org/fullchain.pem \
+//             --tls-key  /etc/letsencrypt/live/play.burxt-lang.org/privkey.pem \
+//             --domain play.burxt-lang.org --data /var/lib/comet
+//     ./comet --acme-only --data /var/lib/comet   # port 80 answers ACME challenges, nothing else
+//
+// `deploy/README.md` is how a server is set up from nothing, certificate included.
 //
 // Run it from the repository root: `environments/`, `web/` and the fetched `.burxt/` packages are read
 // relative to the working directory.
@@ -32,12 +41,35 @@
 // the run's directory, double-forks a process that performs the run and writes `result.json`, and
 // answers `{"run": id}`. The page polls `GET /api/run/<id>`. Double, so the run is adopted by init and
 // never left as a zombie under a worker that will not wait for it.
+//
+// ---- HTTPS, served by comet itself ------------------------------------------------------------------
+//
+// **No proxy in front.** With `--tls-cert` and `--tls-key`, the site is served over TLS on
+// `--https-port` (443) by the same pre-forked workers, through `std/tls.bx`, and `--http-port` (80) is
+// a door with two answers: the ACME challenge files certbot writes into `--acme-root`, and a 301 to
+// the HTTPS address for everything else. Two decisions on the door, each an attack it would otherwise
+// be:
+//
+//   * **A challenge token is `[A-Za-z0-9_-]` and nothing else** — RFC 8555's base64url alphabet — so no
+//     dot, no slash, no percent: there is no spelling of a token that leaves the challenge directory.
+//   * **The redirect's host is never the visitor's text unchecked.** With `--domain` the redirect goes
+//     there whatever Host said; without it, a Host header is used only if it is a hostname. A door that
+//     reflected Host into `Location` would be an open redirect with this site's name on it.
+//
+// **A renewed certificate is picked up without a restart.** Each worker asks `tls_server_changed`
+// every `--tls-recheck` loops — a loop is one request or one idle second, so about once a minute when
+// quiet — and swaps in `tls_server_reload`'s answer. A reload that is refused (certbot caught between
+// writing the chain and the key) keeps the certificate already loaded and says so once.
+//
+// HTTPS answers carry `Strict-Transport-Security: max-age=31536000` without `includeSubDomains`:
+// burxt-lang.org has other subdomains served by GitHub Pages, and they are not this server's to bind.
 use "std/files.bx";
 use "std/string.bx";
 use "std/json.bx";
 use "std/http.bx";
 use "std/net.bx";
 use "std/os.bx";
+use "std/tls.bx";
 use "lang.bx";
 use "mcp.bx";
 
@@ -62,6 +94,14 @@ const CHECKS_PER_MINUTE: Int = 120;
 const RUNS_PER_MINUTE: Int = 20;
 const UPLOADS_PER_HOUR: Int = 30;
 
+// Workers on the HTTP door when TLS is on. It answers a redirect or a small file and never a heavy
+// request, so two keep it answering while one is being replaced.
+const DOOR_WORKERS: Int = 2;
+// How long a TLS handshake may wait on each read or write. TCP_DEFER_ACCEPT keeps a connection that
+// sends nothing out of the workers; this bounds one that sends a byte of a ClientHello and stops.
+const HANDSHAKE_SECONDS: Int = 5;
+const STRICT_TRANSPORT: String = "max-age=31536000";
+
 // Everything a request handler may need beyond the request: where things live, and the two sockets a
 // forked run must close so it holds neither the port nor the visitor's connection.
 class Context {
@@ -72,6 +112,47 @@ class Context {
     server: Int,
     client: Int,
     peer: String,
+    // Whether this request arrived over TLS on comet's own HTTPS port — what MCP needs to hand an
+    // agent `https://` URLs now that no proxy sets `x-forwarded-proto`.
+    secure: Bool,
+}
+
+// Everything a worker needs that is fixed at startup.
+class Plan {
+    store: Store,
+    web: String,
+    star_driver: String,
+    slots: Int,
+    https_port: Int,
+    domain: String,
+    acme_root: String,
+    acme_only: Bool,
+    recheck: Int,
+}
+
+// One accepted connection, plain or TLS. Everything that reads or writes a visitor goes through the
+// three functions below, so the limits in `read_request` hold on both transports.
+class Conn { fd: Int, link: Option<TlsLink> }
+
+function conn_secure(c: Conn) -> Bool {
+    match c.link {
+        Some(l) => { return true; }
+        None => { return false; }
+    }
+}
+
+function conn_read(c: Conn, limit: Int) -> Option<String> touches network {
+    match c.link {
+        Some(l) => { return tls_read(l, limit); }
+        None => { return net_read(c.fd, limit); }
+    }
+}
+
+function conn_close(c: Conn) -> Bool touches network {
+    match c.link {
+        Some(l) => { return tls_close(l); }
+        None => { return net_close(c.fd); }
+    }
 }
 
 // ---- sockets ------------------------------------------------------------------------------------
@@ -157,12 +238,17 @@ function empty_request() -> HttpRequest {
 // is refused from its header**, before any of it is read: answering 413 after reading 100 MB is a
 // limit on memory, not on the client. Chunks are gathered in a list and joined once, because
 // `body = body + chunk` copies the whole body per read — 48 copies of a 3 MiB upload.
-function read_request(fd: Int) -> Incoming touches network, input {
+function read_request(c: Conn) -> Incoming touches network, input {
     let mutable head: String = "";
     let mutable done: Bool = false;
     while !done {
-        match net_read(fd, READ_CHUNK) {
+        match conn_read(c, READ_CHUNK) {
             None => {
+                // `tls_read` says None for a close as well as for a timeout, so over TLS a connection
+                // that ends before its first byte is a close, as an empty read is over plain TCP.
+                if conn_secure(c) && len(head) == 0 {
+                    return Incoming { status: 0, why: "", request: empty_request() };
+                }
                 return Incoming { status: 408, why: "the request did not arrive in time", request: empty_request() };
             }
             Some(chunk) => {
@@ -203,7 +289,7 @@ function read_request(fd: Int) -> Incoming touches network, input {
             let first: Int = push(chunks, request.body);
             let mutable have: Int = len(request.body);
             while have < want {
-                match net_read(fd, READ_CHUNK) {
+                match conn_read(c, READ_CHUNK) {
                     None => {
                         return Incoming { status: 408, why: "the request body did not arrive in time",
                             request: request };
@@ -247,11 +333,17 @@ pure function refusal(status: Int, why: String) -> HttpResponse allocates {
     return json_answer(status, error_json(why));
 }
 
-// Content-Length and Connection are added here, once, so no handler can forget either.
-function send_response(fd: Int, response: HttpResponse) -> Bool touches network {
+// Content-Length and Connection are added here, once, so no handler can forget either — and over TLS,
+// Strict-Transport-Security, so no handler can forget that.
+function send_response(c: Conn, response: HttpResponse) -> Bool touches network {
     let r1: HttpResponse = http_with_header(response, "Content-Length", to_string(len(response.body)));
     let r2: HttpResponse = http_with_header(r1, "Connection", "close");
-    return http_send_response(fd, r2);
+    match c.link {
+        Some(l) => {
+            return tls_send_response(l, http_with_header(r2, "Strict-Transport-Security", STRICT_TRANSPORT));
+        }
+        None => { return http_send_response(c.fd, r2); }
+    }
 }
 
 // ---- static files ---------------------------------------------------------------------------------
@@ -714,40 +806,62 @@ function route(ctx: Context, request: HttpRequest) -> HttpResponse
     return serve_static(ctx, request);
 }
 
-// One connection: accept, read, answer, close. Answers 1 when a request was served, 2 when it was a
-// heavy one (see HEAVY_BYTES), 0 when the accept timed out — the worker's chance to look up.
-function serve_once(store: Store, web: String, star_driver: String, slots: Int, server: Int) -> Int
+// One accepted connection: read, answer, close. Answers 1, or 2 for a heavy one (see HEAVY_BYTES).
+function answer(plan: Plan, listener: Int, c: Conn, peer: String) -> Int
         touches commands, files, input, clock, network {
-    let got: Accepted = accept_peer(server);
-    if got.fd < 0 {
-        return 0;
-    }
     // Five seconds for the request to arrive once its first bytes have (see `defer_accept` for why a
     // connection that sends nothing never reaches here at all).
-    let a: Bool = socket_timeout(got.fd, 5, false);
-    let b: Bool = socket_timeout(got.fd, 30, true);
-    let ctx: Context = Context { store: store, web: web, star_driver: star_driver, slots: slots,
-        server: server, client: got.fd, peer: got.peer };
-    let incoming: Incoming = read_request(got.fd);
+    let a: Bool = socket_timeout(c.fd, 5, false);
+    let b: Bool = socket_timeout(c.fd, 30, true);
+    let ctx: Context = Context { store: plan.store, web: plan.web, star_driver: plan.star_driver,
+        slots: plan.slots, server: listener, client: c.fd, peer: peer, secure: conn_secure(c) };
+    let incoming: Incoming = read_request(c);
     let mutable moved: Int = len(incoming.request.body);
     if incoming.status == 200 {
         let response: HttpResponse = route(ctx, incoming.request);
         moved = moved + len(response.body);
-        let sent: Bool = send_response(got.fd, response);
+        let sent: Bool = send_response(c, response);
     } else {
         if incoming.status != 0 {
-            let sent: Bool = send_response(got.fd, refusal(incoming.status, incoming.why));
+            let sent: Bool = send_response(c, refusal(incoming.status, incoming.why));
         }
     }
-    let closed: Bool = net_close(got.fd);
+    let closed: Bool = conn_close(c);
     if moved > HEAVY_BYTES {
         return 2;
     }
     return 1;
 }
 
-function worker(store: Store, web: String, star_driver: String, slots: Int, server: Int, master: Int)
-        -> Int touches commands, files, input, clock, network {
+// One connection on the plain site: accept, read, answer, close. Answers 1 when a request was
+// served, 2 when it was a heavy one, 0 when the accept timed out — the worker's chance to look up.
+function serve_once(plan: Plan, server: Int) -> Int touches commands, files, input, clock, network {
+    let got: Accepted = accept_peer(server);
+    if got.fd < 0 {
+        return 0;
+    }
+    let none: Option<TlsLink> = Option.None;
+    return answer(plan, server, Conn { fd: got.fd, link: none }, got.peer);
+}
+
+// The same over TLS. **A failed handshake is a connection served, not an error**: a scanner speaking
+// plain HTTP to 443 is the normal case, and `tls_accept` has already closed its socket.
+function serve_once_tls(plan: Plan, tls: TlsServer, server: Int) -> Int
+        touches commands, files, input, clock, network {
+    let got: Accepted = accept_peer(server);
+    if got.fd < 0 {
+        return 0;
+    }
+    match tls_accept(tls, got.fd) {
+        None => { return 1; }
+        Some(link) => {
+            let found: Option<TlsLink> = Option.Some(link);
+            return answer(plan, server, Conn { fd: got.fd, link: found }, got.peer);
+        }
+    }
+}
+
+function worker(plan: Plan, server: Int, master: Int) -> Int touches commands, files, input, clock, network {
     let mutable served: Int = 0;
     while served < REQUESTS_PER_WORKER {
         if getppid() != master {
@@ -755,7 +869,195 @@ function worker(store: Store, web: String, star_driver: String, slots: Int, serv
         }
         // Nothing built while serving escapes this body — only the Int — so the block releases the
         // request's memory when it ends. Measured flat over thousands of requests; see tests/server.bx.
-        let one: Int = serve_once(store, web, star_driver, slots, server);
+        let one: Int = serve_once(plan, server);
+        if one == 2 {
+            return served + 1;
+        }
+        served = served + one;
+    }
+    return served;
+}
+
+// A TLS worker, which also keeps its certificate current. It asks at once, because the context it
+// inherited is the master's, which may predate a renewal; then every `plan.recheck` loops.
+function tls_worker(plan: Plan, first: TlsServer, server: Int, master: Int) -> Int
+        touches commands, files, input, clock, network {
+    let mutable tls: TlsServer = first;
+    let mutable since: Int = plan.recheck;
+    let mutable complained: Bool = false;
+    let mutable served: Int = 0;
+    while served < REQUESTS_PER_WORKER {
+        if getppid() != master {
+            return served;
+        }
+        if since >= plan.recheck {
+            since = 0;
+            if tls_server_changed(tls) {
+                match tls_server_reload(tls) {
+                    Error(why) => {
+                        // Once per worker, not once a minute for as long as it stays broken.
+                        if !complained {
+                            print_error("comet: worker " + to_string(os_pid()) + " kept the certificate"
+                                + " it had — the one on disk was refused: " + why);
+                            complained = true;
+                        }
+                    }
+                    Ok(fresh) => {
+                        let old: Bool = tls_server_free(tls);
+                        tls = fresh;
+                        complained = false;
+                        print("comet: worker " + to_string(os_pid()) + " loaded the renewed certificate");
+                        let flushed: Bool = os_flush();
+                    }
+                }
+            }
+        }
+        let one: Int = serve_once_tls(plan, tls, server);
+        since += 1;
+        if one == 2 {
+            return served + 1;
+        }
+        served = served + one;
+    }
+    return served;
+}
+
+// ---- the HTTP door: ACME challenges, and a redirect for everything else ---------------------------
+
+// RFC 8555 §8.3: a token is base64url, `[A-Za-z0-9_-]`. Nothing else is a token, so nothing else is
+// looked up — no dot, slash or percent reaches the filesystem.
+pure function token_ok(token: String) -> Bool {
+    if len(token) < 1 || len(token) > 255 {
+        return false;
+    }
+    let mutable i: Int = 0;
+    while i < len(token) {
+        let c: Int = byte_at(token, i);
+        let letter: Bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        let digit: Bool = c >= 48 && c <= 57;
+        if !letter && !digit && c != 95 && c != 45 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// A DNS name: letters, digits, dots and hyphens, 1–253 bytes, starting with a letter or digit, no
+// empty label. Lowercase only, because the caller lowers it first.
+pure function hostname_ok(host: String) -> Bool {
+    if len(host) < 1 || len(host) > 253 {
+        return false;
+    }
+    if string_contains(host, "..") || string_ends_with(host, "-") {
+        return false;
+    }
+    let mutable i: Int = 0;
+    while i < len(host) {
+        let c: Int = byte_at(host, i);
+        let letter: Bool = c >= 97 && c <= 122;
+        let digit: Bool = c >= 48 && c <= 57;
+        if i == 0 && !letter && !digit {
+            return false;
+        }
+        if !letter && !digit && c != 46 && c != 45 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// The host a redirect may name, or "" when there is none it may. With `--domain`, always that.
+// Without, the Host header with any `:port` removed, only if it is a hostname.
+function redirect_host(plan: Plan, request: HttpRequest) -> String {
+    if len(plan.domain) > 0 {
+        return plan.domain;
+    }
+    match http_header(request, "host") {
+        None => { return ""; }
+        Some(h) => {
+            let mutable host: String = string_to_lower_ascii(string_trim(h));
+            let colon: Int = string_find(host, ":");
+            if colon >= 0 {
+                host = substring(host, 0, colon);
+            }
+            if hostname_ok(host) {
+                return host;
+            }
+            return "";
+        }
+    }
+}
+
+function door_answer(plan: Plan, request: HttpRequest) -> HttpResponse touches commands, files {
+    let prefix: String = "/.well-known/acme-challenge/";
+    if string_starts_with(request.path, prefix) {
+        if request.method != "GET" && request.method != "HEAD" {
+            return refusal(405, "an ACME challenge is read with GET");
+        }
+        let token: String = substring(request.path, len(prefix), len(request.path) - len(prefix));
+        if !token_ok(token) {
+            return refusal(404, "no such challenge — a token is letters, digits, `_` and `-`");
+        }
+        match file_read_maybe(plan.acme_root + prefix + token) {
+            None => { return refusal(404, "no such challenge"); }
+            Some(text) => { return respond(200, "text/plain; charset=utf-8", text); }
+        }
+    }
+    if plan.acme_only {
+        return refusal(503, "this server is being set up: until its certificate is issued, this port"
+            + " answers ACME challenges and nothing else");
+    }
+    let host: String = redirect_host(plan, request);
+    if len(host) == 0 {
+        return refusal(400, "send a Host header naming this server, and you will be sent to its HTTPS"
+            + " address");
+    }
+    let mutable port: String = "";
+    if plan.https_port != 443 {
+        port = ":" + to_string(plan.https_port);
+    }
+    let mutable target: String = request.target;
+    if !string_starts_with(target, "/") {
+        target = "/";
+    }
+    let place: String = "https://" + host + port + target;
+    let moved: HttpResponse = respond(301, "text/plain; charset=utf-8", "moved to " + place + "\n");
+    return http_with_header(moved, "Location", place);
+}
+
+function door_once(plan: Plan, server: Int) -> Int touches commands, files, input, clock, network {
+    let got: Accepted = accept_peer(server);
+    if got.fd < 0 {
+        return 0;
+    }
+    let none: Option<TlsLink> = Option.None;
+    let c: Conn = Conn { fd: got.fd, link: none };
+    let a: Bool = socket_timeout(c.fd, 5, false);
+    let b: Bool = socket_timeout(c.fd, 30, true);
+    let incoming: Incoming = read_request(c);
+    if incoming.status == 200 {
+        let sent: Bool = send_response(c, door_answer(plan, incoming.request));
+    } else {
+        if incoming.status != 0 {
+            let sent: Bool = send_response(c, refusal(incoming.status, incoming.why));
+        }
+    }
+    let closed: Bool = conn_close(c);
+    if len(incoming.request.body) > HEAVY_BYTES {
+        return 2;
+    }
+    return 1;
+}
+
+function door_worker(plan: Plan, server: Int, master: Int) -> Int touches commands, files, input, clock, network {
+    let mutable served: Int = 0;
+    while served < REQUESTS_PER_WORKER {
+        if getppid() != master {
+            return served;
+        }
+        let one: Int = door_once(plan, server);
         if one == 2 {
             return served + 1;
         }
@@ -857,15 +1159,19 @@ function options_known() -> Bool touches input {
     let mutable i: Int = 1;
     while i < os_arg_count() {
         let flag: String = os_arg(i);
-        if flag == "--provision" {
+        if flag == "--provision" || flag == "--acme-only" {
             i += 1;
         } else {
             if flag == "--port" || flag == "--workers" || flag == "--sandboxes" || flag == "--data"
-                || flag == "--web" {
+                || flag == "--web" || flag == "--tls-cert" || flag == "--tls-key" || flag == "--https-port"
+                || flag == "--http-port" || flag == "--acme-root" || flag == "--domain"
+                || flag == "--tls-recheck" {
                 i += 2;
             } else {
                 print_error("comet: unknown option `" + flag + "`. Options: --port N, --workers N,"
-                    + " --sandboxes N, --data DIR, --web DIR, --provision");
+                    + " --sandboxes N, --data DIR, --web DIR, --provision; for HTTPS --tls-cert FILE"
+                    + " --tls-key FILE, --https-port N, --http-port N, --domain NAME, --acme-root DIR,"
+                    + " --tls-recheck N, --acme-only");
                 return false;
             }
         }
@@ -899,6 +1205,50 @@ if listen_port < 1 || listen_port > 65535 || worker_count < 1 || worker_count > 
     exit(2);
 }
 
+// ---- HTTPS options: refused as a set, before anything is opened ----
+let cert_path: String = option_text("--tls-cert", "");
+let key_path: String = option_text("--tls-key", "");
+let acme_only: Bool = option_flag("--acme-only");
+let tls_on: Bool = len(cert_path) > 0 && len(key_path) > 0;
+if (len(cert_path) > 0) != (len(key_path) > 0) {
+    print_error("comet: --tls-cert and --tls-key go together — pass both (certbot's fullchain.pem and"
+        + " privkey.pem from the same live/<domain>/ directory), or neither to serve plain HTTP on --port");
+    exit(2);
+}
+if tls_on && acme_only {
+    print_error("comet: --acme-only is for issuing the FIRST certificate, before there is one to pass"
+        + " — drop it once --tls-cert and --tls-key exist; with them, port 80 answers challenges anyway");
+    exit(2);
+}
+if (tls_on || acme_only) && option_flag("--port") {
+    print_error("comet: with TLS, comet listens on --https-port (default 443) and --http-port (default"
+        + " 80); --port is the plain-HTTP port for local development");
+    exit(2);
+}
+if !tls_on && !acme_only && (option_flag("--https-port") || option_flag("--http-port")
+    || option_flag("--domain") || option_flag("--acme-root") || option_flag("--tls-recheck")) {
+    print_error("comet: --https-port, --http-port, --domain, --acme-root and --tls-recheck only mean"
+        + " something with --tls-cert and --tls-key (or --acme-only); without them comet serves plain HTTP"
+        + " on --port");
+    exit(2);
+}
+let https_port: Int = option_int("--https-port", 443);
+let http_port: Int = option_int("--http-port", 80);
+let tls_recheck: Int = option_int("--tls-recheck", 60);
+let domain: String = string_to_lower_ascii(option_text("--domain", ""));
+let acme_root: String = option_text("--acme-root", data_dir + "/acme");
+if https_port < 1 || https_port > 65535 || http_port < 1 || http_port > 65535 || https_port == http_port
+    || tls_recheck < 1 {
+    print_error("comet: --https-port and --http-port must be two different ports, 1–65535, and"
+        + " --tls-recheck at least 1");
+    exit(2);
+}
+if len(domain) > 0 && !hostname_ok(domain) {
+    print_error("comet: --domain must be a hostname such as play.burxt-lang.org — `" + domain
+        + "` is not one");
+    exit(2);
+}
+
 let the_store: Store = store_open(data_dir);
 if !file_is_directory(data_dir + "/runs") {
     print_error("comet: cannot use `" + data_dir + "` as the data directory — it could not be created");
@@ -913,7 +1263,7 @@ if provision_only {
     exit(0);
 }
 
-if !file_is_file(web_dir + "/index.html") {
+if !acme_only && !file_is_file(web_dir + "/index.html") {
     print_error("comet: no " + web_dir + "/index.html — run this from the repository root, or pass --web");
     exit(2);
 }
@@ -922,62 +1272,193 @@ if !file_is_file(web_dir + "/index.html") {
 // does not, so its absence is said once here and previews answer 404 rather than the server refusing.
 let driver_found: Capture = os_capture_status("ls -d .burxt/packages/*star-burxt*/examples 2>/dev/null | head -1");
 let driver_dir: String = string_trim(driver_found.output);
-if len(driver_dir) == 0 || !file_is_file(driver_dir + "/app.js") {
+if !acme_only && (len(driver_dir) == 0 || !file_is_file(driver_dir + "/app.js")) {
     print_error("comet: star's driver was not found under .burxt/ — run `burxt fetch`. Previews will not"
         + " load until it is.");
 }
 
-match net_listen(listen_port, 128) {
-    None => {
-        print_error("comet: cannot listen on " + to_string(listen_port) + " — something else is probably using"
-            + " it; pass --port");
-        exit(1);
-    }
-    Some(listener) => {
-        let timed: Bool = socket_timeout(listener, 1, false);
-        let deferred: Bool = defer_accept(listener, 30);
-        let master_pid: Int = os_pid();
-        print("comet on http://localhost:" + to_string(listen_port) + " — " + to_string(worker_count)
-            + " workers, " + to_string(slot_count) + " sandboxes, data in " + data_dir);
-        let flushed: Bool = os_flush();
+let plan: Plan = Plan { store: the_store, web: web_dir, star_driver: driver_dir, slots: slot_count,
+    https_port: https_port, domain: domain, acme_root: acme_root, acme_only: acme_only,
+    recheck: tls_recheck };
 
-        let mutable janitor_pid: Int = os_fork();
-        if janitor_pid == 0 {
-            let x: Bool = net_close(listener);
-            let j: Int = janitor(the_store, master_pid);
+if tls_on || acme_only {
+    // certbot writes `<acme-root>/.well-known/acme-challenge/<token>` and makes the two directories
+    // itself; the root must exist for `-w` to name it.
+    let made: Bool = file_make_directory(acme_root);
+    if !file_is_directory(acme_root) {
+        print_error("comet: cannot use `" + acme_root + "` as the ACME root — it could not be created");
+        exit(2);
+    }
+}
+
+// A listening socket on `port`, or the process ends with a sentence that names the usual cause.
+function listen_or_exit(port: Int, flag: String) -> Int touches network, input {
+    match net_listen(port, 128) {
+        None => {
+            let mutable why: String = "something else is probably using it; pass " + flag;
+            if port < 1024 {
+                why = "a port below 1024 needs CAP_NET_BIND_SERVICE: run comet under deploy/comet.service"
+                    + " (AmbientCapabilities), or `sudo setcap cap_net_bind_service=+ep` on the binary —"
+                    + " or something else is using it";
+            }
+            print_error("comet: cannot listen on " + to_string(port) + " — " + why);
+            exit(1);
+        }
+        Some(fd) => { return fd; }
+    }
+    return 0 - 1;
+}
+
+// A worker of either kind, forked; the parent gets its pid. `site` is -1 in --acme-only.
+function spawn(door: Bool, plan: Plan, tls: Option<TlsServer>, site: Int, gate: Int, master: Int) -> Int
+        touches commands, files, input, clock, network {
+    let pid: Int = os_fork();
+    if pid == 0 {
+        if door {
+            if site >= 0 {
+                let x: Bool = net_close(site);
+            }
+            let n: Int = door_worker(plan, gate, master);
             exit(0);
         }
-        let mutable w: Int = 0;
-        while w < worker_count {
-            let pid: Int = os_fork();
-            if pid == 0 {
-                let n: Int = worker(the_store, web_dir, driver_dir, slot_count, listener, master_pid);
-                exit(0);
-            }
-            w += 1;
+        if gate >= 0 {
+            let y: Bool = net_close(gate);
         }
-        // Replace whatever exits. A short pause before each replacement, so a worker that dies at once
-        // — a bug, a full disk — costs a fork every 100 ms rather than a fork storm.
-        while true {
-            let gone: Int = os_wait_for_child();
-            if gone < 0 {
-                let slept: Bool = os_sleep(1000);
-            } else {
-                let paused: Bool = os_sleep(100);
-                if gone == janitor_pid {
-                    janitor_pid = os_fork();
-                    if janitor_pid == 0 {
-                        let x: Bool = net_close(listener);
-                        let j: Int = janitor(the_store, master_pid);
-                        exit(0);
-                    }
-                } else {
-                    let pid: Int = os_fork();
-                    if pid == 0 {
-                        let n: Int = worker(the_store, web_dir, driver_dir, slot_count, listener, master_pid);
-                        exit(0);
-                    }
+        match tls {
+            Some(server) => { let n: Int = tls_worker(plan, server, site, master); }
+            None => { let n: Int = worker(plan, site, master); }
+        }
+        exit(0);
+    }
+    return pid;
+}
+
+function janitor_spawn(store: Store, site: Int, gate: Int, master: Int) -> Int
+        touches commands, files, input, clock, network {
+    let pid: Int = os_fork();
+    if pid == 0 {
+        if site >= 0 {
+            let x: Bool = net_close(site);
+        }
+        if gate >= 0 {
+            let y: Bool = net_close(gate);
+        }
+        let j: Int = janitor(store, master);
+        exit(0);
+    }
+    return pid;
+}
+
+// The certificate, loaded once here so a bad pair is refused at startup by name, not by the first
+// browser to connect.
+let mutable the_tls: Option<TlsServer> = Option.None;
+if tls_on {
+    match tls_server_context(cert_path, key_path) {
+        Error(why) => {
+            print_error("comet: cannot serve HTTPS — " + why);
+            exit(2);
+        }
+        Ok(loaded) => { the_tls = Option.Some(tls_server_with_timeout(loaded, HANDSHAKE_SECONDS)); }
+    }
+}
+
+let mutable site_fd: Int = 0 - 1;
+let mutable gate_fd: Int = 0 - 1;
+if tls_on {
+    site_fd = listen_or_exit(https_port, "--https-port");
+}
+if tls_on || acme_only {
+    gate_fd = listen_or_exit(http_port, "--http-port");
+}
+if !tls_on && !acme_only {
+    site_fd = listen_or_exit(listen_port, "--port");
+}
+if site_fd >= 0 {
+    let timed: Bool = socket_timeout(site_fd, 1, false);
+    let deferred: Bool = defer_accept(site_fd, 30);
+}
+if gate_fd >= 0 {
+    let timed_gate: Bool = socket_timeout(gate_fd, 1, false);
+    let deferred_gate: Bool = defer_accept(gate_fd, 30);
+}
+let master_pid: Int = os_pid();
+let mutable shown: String = "localhost";
+if len(domain) > 0 {
+    shown = domain;
+}
+if acme_only {
+    print("comet answering ACME challenges on port " + to_string(http_port) + " from " + acme_root
+        + " — nothing else is served until the certificate exists");
+} else {
+    if tls_on {
+        print("comet on https://" + shown + ":" + to_string(https_port) + " (http on "
+            + to_string(http_port) + " redirects) — " + to_string(worker_count) + " workers, "
+            + to_string(slot_count) + " sandboxes, data in " + data_dir);
+    } else {
+        print("comet on http://localhost:" + to_string(listen_port) + " — " + to_string(worker_count)
+            + " workers, " + to_string(slot_count) + " sandboxes, data in " + data_dir);
+    }
+}
+let flushed: Bool = os_flush();
+
+let mutable janitor_pid: Int = 0 - 1;
+if !acme_only {
+    janitor_pid = janitor_spawn(the_store, site_fd, gate_fd, master_pid);
+}
+let mutable w: Int = 0;
+if site_fd >= 0 {
+    while w < worker_count {
+        let pid: Int = spawn(false, plan, the_tls, site_fd, gate_fd, master_pid);
+        w += 1;
+    }
+}
+let mutable door_pids: [Int] = [];
+if gate_fd >= 0 {
+    let mutable d: Int = 0;
+    while d < DOOR_WORKERS {
+        let pid: Int = spawn(true, plan, the_tls, site_fd, gate_fd, master_pid);
+        let kept: Int = push(door_pids, pid);
+        d += 1;
+    }
+}
+// Replace whatever exits, as the kind it was. A short pause before each replacement, so a worker that
+// dies at once — a bug, a full disk — costs a fork every 100 ms rather than a fork storm. Before a TLS
+// worker is replaced the master renews its own copy of the certificate if it changed, so the
+// replacement does not start with one it would reload at once.
+while true {
+    let gone: Int = os_wait_for_child();
+    if gone < 0 {
+        let slept: Bool = os_sleep(1000);
+    } else {
+        let paused: Bool = os_sleep(100);
+        if gone == janitor_pid {
+            janitor_pid = janitor_spawn(the_store, site_fd, gate_fd, master_pid);
+        } else {
+            let mutable was_door: Bool = false;
+            let mutable k: Int = 0;
+            while k < len(door_pids) {
+                if door_pids[k] == gone {
+                    door_pids[k] = spawn(true, plan, the_tls, site_fd, gate_fd, master_pid);
+                    was_door = true;
                 }
+                k += 1;
+            }
+            if !was_door {
+                match the_tls {
+                    Some(held) => {
+                        if tls_server_changed(held) {
+                            match tls_server_reload(held) {
+                                Error(why) => { }
+                                Ok(fresh) => {
+                                    let old: Bool = tls_server_free(held);
+                                    the_tls = Option.Some(fresh);
+                                }
+                            }
+                        }
+                    }
+                    None => { }
+                }
+                let pid: Int = spawn(false, plan, the_tls, site_fd, gate_fd, master_pid);
             }
         }
     }

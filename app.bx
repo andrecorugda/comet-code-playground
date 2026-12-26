@@ -34,9 +34,21 @@ function built(path: String, sources: String) -> Bool touches files, commands, i
     } else {
         print("  building " + path);
     }
-    let made: Capture = os_capture_status("burxt build service/comet.bx -o " + file_quote(path) + " 2>&1");
+    // comet serves HTTPS through std/tls.bx, which binds OpenSSL, and Burxt has no way to name a
+    // library in the source: the link flags go after the source, here and in every other build of it.
+    let made: Capture = os_capture_status(
+        "burxt build service/comet.bx -o " + file_quote(path) + " -lssl -lcrypto 2>&1");
     if made.code != 0 {
         print_error(made.output + made.errors);
+        let said: String = made.output + made.errors;
+        if string_contains(said, "tls_server_context") || string_contains(said, "TlsServer") {
+            print_error("comet needs a Burxt whose std/tls.bx can serve TLS (tls_server_context),"
+                + " which Burxt 1.8.0 is the first to ship. Install Burxt 1.8.0 or later"
+                + " (deploy/README.md, step 3).");
+        } else if string_contains(said, "lssl") || string_contains(said, "lcrypto") {
+            print_error("comet links OpenSSL. Install its development files:"
+                + " sudo apt install libssl-dev");
+        }
         return false;
     }
     return true;

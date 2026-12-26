@@ -233,7 +233,11 @@ function mcp_errors_in(ds: [Json]) -> Bool {
 // this machine.
 function mcp_origin(ctx: Context, request: HttpRequest) -> String {
     let mutable scheme: String = "http";
-    if ctx.peer == "127.0.0.1" {
+    // comet serving TLS itself: the agent reached it over HTTPS, whatever any header says.
+    if ctx.secure {
+        scheme = "https";
+    }
+    if !ctx.secure && ctx.peer == "127.0.0.1" {
         match http_header(request, "x-forwarded-proto") {
             Some(p) => {
                 let first: String = string_trim(string_to_lower_ascii(string_split(p, ",")[0]));

@@ -16,6 +16,11 @@
 //
 // Sandbox runs (Burxt in Docker, star built to wasm) need Docker and provisioned images. Without them
 // those checks are reported as SKIPPED, counted separately, and never as passes.
+//
+// comet binds OpenSSL through `std/tls.bx`, so it is built with `-lssl -lcrypto`, against a Burxt
+// library that has the TLS server (`BURXT_LIB=$HOME/burxt/lib` until a release ships it). The HTTPS
+// checks mint their own certificates with the `openssl` command and speak to the server with `curl`
+// and `openssl s_client`; without those two commands they are SKIPPED.
 use "std/files.bx";
 use "std/string.bx";
 use "std/json.bx";
@@ -367,6 +372,108 @@ function read_or_empty_log(path: String) -> String touches files {
     }
 }
 
+
+// ---- talking HTTPS --------------------------------------------------------------------------------
+
+// A port nobody is listening on at the moment of asking.
+function free_port() -> Int touches network, input {
+    match net_listen_any_port(1) {
+        None => { return 0; }
+        Some(fd) => {
+            let mutable p: Int = 0;
+            match net_port_of(fd) {
+                Some(found) => { p = found; }
+                None => { p = 0; }
+            }
+            let shut: Bool = net_close(fd);
+            return p;
+        }
+    }
+}
+
+// `curl` over TLS trusting exactly `ca`, with the response head included. The name is `localhost`,
+// which is what the test certificates are for, so the hostname is verified as well as the chain.
+function curl_https(port: Int, path: String, ca: String) -> Capture touches commands, files, input {
+    return os_capture_status("curl -sS -i --max-time 10 --cacert " + quoted(ca) + " "
+        + quoted("https://localhost:" + to_string(port) + path) + " 2>&1");
+}
+
+pure function status_of_curl(c: Capture) -> Int {
+    return status_of_raw(c.output);
+}
+
+// The serial of the certificate the server presents, as `openssl x509 -serial` prints it.
+function served_serial(port: Int) -> String touches commands, files, input {
+    let got: Capture = os_capture_status("openssl s_client -connect 127.0.0.1:" + to_string(port)
+        + " -servername localhost </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null");
+    return string_trim(got.output);
+}
+
+function file_serial(pem: String) -> String touches commands, files, input {
+    return string_trim(os_capture_status("openssl x509 -noout -serial -in " + quoted(pem)).output);
+}
+
+// A header's value in a response written by hand, or "".
+pure function raw_header(text: String, name: String) -> String allocates {
+    let head_end: Int = string_find(text + "\r\n\r\n", "\r\n\r\n");
+    let lines: [String] = string_split(substring(text, 0, head_end), "\r\n");
+    let mutable i: Int = 1;
+    while i < len(lines) {
+        let colon: Int = string_find(lines[i], ":");
+        if colon > 0 && string_equals_ignore_case(substring(lines[i], 0, colon), name) {
+            return string_trim(substring(lines[i], colon + 1, len(lines[i]) - colon - 1));
+        }
+        i += 1;
+    }
+    return "";
+}
+
+// Milliseconds on CLOCK_MONOTONIC (1 on Linux), for durations. **Not the wall clock**: a run here
+// measured a 5-second bound as 11 352 ms when WSL stepped its clock mid-measurement. std/time.bx has
+// only the wall clock, so the one call is bound here: `struct timespec`, two little-endian 64-bit
+// values.
+external function clock_gettime(id: i32, spec: CPointer) -> CInt touches clock;
+external function malloc(size: Int) -> CPointer;
+external function free(p: CPointer) -> Int;
+
+function now_ms() -> Int touches clock {
+    let spec: CPointer = malloc(16);
+    let got: Int = clock_gettime(1, spec);
+    let bytes: [Int] = c_bytes_at(spec, 16);
+    let gone: Int = free(spec);
+    let mutable seconds: Int = 0;
+    let mutable nanos: Int = 0;
+    let mutable i: Int = 7;
+    while i >= 0 {
+        seconds = seconds * 256 + bytes[i];
+        nanos = nanos * 256 + bytes[i + 8];
+        i -= 1;
+    }
+    return seconds * 1000 + divide_floor(nanos, 1000000);
+}
+
+function door_get(port: Int, path: String, host: String) -> String touches network, input {
+    return raw(port, "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
+}
+
+// What a failed build of comet most likely needs, as a sentence a person can act on, or "". comet
+// serves HTTPS through `std/tls.bx`, which binds OpenSSL (so it links with `-lssl -lcrypto`) and needs
+// the TLS server half that no Burxt release up to 1.7.0 ships. For the latter the compiler says
+// "unknown type `TlsServer`", which names the symptom and not the cause. app.bx says the same.
+pure function comet_build_advice(output: String) -> String allocates {
+    if string_contains(output, "TlsServer") || string_contains(output, "tls_server_") {
+        return "comet needs Burxt 1.8.0 or later, the first release whose std/tls.bx ships"
+            + " `tls_server_context`, and this compiler's library does not have it. Install Burxt"
+            + " 1.8.0 (deploy/README.md, step 3), or point BURXT_LIB at a 1.8.0 library.";
+    }
+    if string_contains(output, "lssl") || string_contains(output, "lcrypto")
+        || string_contains(output, "undefined reference to `SSL_") {
+        return "comet links OpenSSL (-lssl -lcrypto) and the linker could not find it: install the"
+            + " development files (sudo apt-get install libssl-dev).";
+    }
+    return "";
+}
+
 // ---- setup ----------------------------------------------------------------------------------------
 
 let mutable tally: Tally = Tally { ran: 0, broken: 0, skipped: 0 };
@@ -383,9 +490,15 @@ let data: String = scratch + "/data";
 let binary: String = scratch + "/comet";
 
 print("building service/comet.bx");
-let built: Capture = os_capture_status("burxt build service/comet.bx -o " + quoted(binary) + " 2>&1");
+let built: Capture = os_capture_status("burxt build service/comet.bx -o " + quoted(binary)
+    + " -lssl -lcrypto 2>&1");
 if built.code != 0 {
     print_error(built.output + built.errors);
+    let advice: String = comet_build_advice(built.output + built.errors);
+    if len(advice) > 0 {
+        print_error(advice);
+    }
+    let dropped: Capture = os_capture_status("rm -rf " + quoted(scratch));
     exit(2);
 }
 
@@ -1091,6 +1204,254 @@ if up {
     let x48: Int = check(tally, before > 0 && after_rss - before < 20480,
         "600 requests leave the workers' memory flat (" + to_string(before) + " KB -> "
             + to_string(after_rss) + " KB)", to_string(after_rss - before) + " KB grown");
+}
+
+
+// ---- HTTPS: comet serving TLS itself ------------------------------------------------------------------
+//
+// A second server, on two more spare ports, with a certificate minted for this run. The plain server
+// above is untouched by any of it: no TLS option, the same behaviour as before.
+print("");
+print("https");
+let tools_up: Bool = os_capture_status("command -v openssl >/dev/null && command -v curl >/dev/null").code == 0;
+if !tools_up {
+    let s_tls: Int = skip(tally, "every HTTPS check", "the openssl and curl commands are needed");
+} else {
+    let certs: String = scratch + "/certs";
+    let live: String = scratch + "/live";
+    // **Backdated an hour, and by `openssl ca` because `req -x509` cannot backdate in OpenSSL 3.0.**
+    // A certificate whose notBefore is "now" fails verification the moment the wall clock steps back
+    // a second — measured here, on WSL, where curl answered "certificate is not yet valid" between two
+    // checks of the same run.
+    let made_certs: Bool = file_make_directory(certs);
+    let made_live: Bool = file_make_directory(live);
+    let conf: Int = file_write(certs + "/ca.cnf", "[ca]\ndefault_ca=d\n[d]\ndatabase=index.txt\n"
+        + "new_certs_dir=.\nrand_serial=yes\ndefault_md=sha256\npolicy=p\nunique_subject=no\n"
+        + "[p]\ncommonName=supplied\n[ext]\nsubjectAltName=DNS:localhost\n"
+        + "basicConstraints=critical,CA:TRUE\nkeyUsage=digitalSignature,keyEncipherment,keyCertSign\n"
+        + "extendedKeyUsage=serverAuth\n");
+    let index: Int = file_write(certs + "/index.txt", "");
+    let mint: Capture = os_capture_status("cd " + quoted(certs) + " && from=$(date -u -d '-1 hour'"
+        + " +%Y%m%d%H%M%SZ) && to=$(date -u -d '+2 days' +%Y%m%d%H%M%SZ) && for n in a b; do"
+        + " openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout $n.key -out $n.csr"
+        + " >/dev/null 2>&1 && openssl ca -batch -notext -config ca.cnf -selfsign -keyfile $n.key"
+        + " -in $n.csr -startdate $from -enddate $to -extensions ext -out $n.pem >/dev/null 2>&1"
+        + " || exit 1; done && cp a.pem " + quoted(live + "/fullchain.pem")
+        + " && cp a.key " + quoted(live + "/privkey.pem"));
+    let x_t0: Int = check(tally, mint.code == 0 && file_serial(certs + "/a.pem") != file_serial(certs + "/b.pem")
+        && len(file_serial(certs + "/a.pem")) > 7, "plant: two self-signed localhost certificates with different serials",
+        mint.output + mint.errors);
+    let chain: String = live + "/fullchain.pem";
+    let key: String = live + "/privkey.pem";
+    let ca_a: String = certs + "/a.pem";
+    let ca_b: String = certs + "/b.pem";
+
+    // Refusals at startup, each with a sentence and before anything is bound.
+    let half: Capture = os_capture_status(quoted(binary) + " --tls-cert " + quoted(chain) + " --data "
+        + quoted(scratch + "/refused") + " 2>&1");
+    let x_t1: Int = check(tally, half.code == 2 && contains(half.output, "go together"),
+        "--tls-cert without --tls-key is refused with a sentence", half.output);
+    let mismatched: Capture = os_capture_status(quoted(binary) + " --tls-cert " + quoted(chain)
+        + " --tls-key " + quoted(certs + "/b.key") + " --https-port 1 --http-port 2 --data "
+        + quoted(scratch + "/refused") + " 2>&1");
+    let x_t2: Int = check(tally, mismatched.code == 2 && contains(mismatched.output, "does not belong to the certificate"),
+        "a key from another certificate is refused at startup, by name", mismatched.output);
+    let with_port: Capture = os_capture_status(quoted(binary) + " --tls-cert " + quoted(chain) + " --tls-key "
+        + quoted(key) + " --port 8080 2>&1");
+    let x_t3: Int = check(tally, with_port.code == 2 && contains(with_port.output, "--https-port"),
+        "--port beside TLS is refused, naming the ports TLS uses", with_port.output);
+
+    let tls_port: Int = free_port();
+    let door_port: Int = free_port();
+    let data2: String = scratch + "/data-tls";
+    let tls_started: Capture = os_capture_status(quoted(binary) + " --tls-cert " + quoted(chain)
+        + " --tls-key " + quoted(key) + " --https-port " + to_string(tls_port) + " --http-port "
+        + to_string(door_port) + " --workers 2 --tls-recheck 1 --data " + quoted(data2) + " >"
+        + quoted(scratch + "/tls.log") + " 2>&1 & echo $!");
+    let tls_master: String = string_trim(tls_started.output);
+    let mutable tls_up: Bool = false;
+    let mutable t_tries: Int = 0;
+    while t_tries < 50 && !tls_up {
+        tls_up = status_of_curl(curl_https(tls_port, "/api/status", ca_a)) == 200;
+        if !tls_up {
+            let slept: Bool = os_sleep(100);
+        }
+        t_tries += 1;
+    }
+    let status_tls: Capture = curl_https(tls_port, "/api/status", ca_a);
+    let x_t4: Int = check(tally, tls_up && status_of_curl(status_tls) == 200
+        && contains(status_tls.output, "\"bmx\":\{\"check\":true"),
+        "GET /api/status over HTTPS, trusting only the test certificate",
+        clip(status_tls.output) + " / " + read_or_empty_log(scratch + "/tls.log"));
+    let hsts: String = raw_header(status_tls.output, "strict-transport-security");
+    let x_t5: Int = check(tally, hsts == "max-age=31536000",
+        "HTTPS answers carry Strict-Transport-Security: max-age=31536000, without includeSubDomains",
+        "got `" + hsts + "`");
+    let untrusted: Capture = curl_https(tls_port, "/api/status", ca_b);
+    let x_t6: Int = check(tally, status_of_curl(untrusted) == 0 && untrusted.code != 0,
+        "control: a client trusting a different certificate is refused", clip(untrusted.output));
+
+    if tls_up {
+        // The redirect keeps path and query, and goes to the HTTPS port.
+        let moved: String = door_get(door_port, "/some/path?a=1&b=two", "localhost:" + to_string(door_port));
+        let location: String = raw_header(moved, "location");
+        let x_t7: Int = check(tally, status_of_raw(moved) == 301
+            && location == "https://localhost:" + to_string(tls_port) + "/some/path?a=1&b=two"
+            && raw_header(moved, "strict-transport-security") == "",
+            "plain HTTP is a 301 to https://<host>:<https-port><path>?<query>", clip(moved));
+
+        // A Host that is not a hostname never reaches Location.
+        let evil: String = door_get(door_port, "/x", "evil.example/@attacker");
+        let quoting: String = door_get(door_port, "/x", "a\"><script>alert(1)</script>");
+        // The control: the same request with a hostname for Host IS redirected, so a 400 below is the
+        // Host's doing and not the path's.
+        let fine: String = door_get(door_port, "/x", "good.example");
+        let x_t8a: Int = check(tally, status_of_raw(fine) == 301
+            && raw_header(fine, "location") == "https://good.example:" + to_string(tls_port) + "/x",
+            "control: a Host that is a hostname is redirected to (no --domain given)", clip(fine));
+        let x_t8: Int = check(tally, status_of_raw(evil) == 400 && raw_header(evil, "location") == ""
+            && !contains(evil, "attacker") && status_of_raw(quoting) == 400 && !contains(quoting, "<script>"),
+            "a Host header that is not a hostname is refused, and none of it is reflected",
+            clip(evil) + " / " + clip(quoting));
+
+        // ACME: the token certbot would write is served, byte for byte.
+        let challenges: String = data2 + "/acme/.well-known/acme-challenge";
+        let made_dir: Bool = file_make_directory(challenges);
+        let token: String = "Tk_9-xYz";
+        let wrote_token: Int = file_write(challenges + "/" + token, "Tk_9-xYz.thumbprint");
+        let served_token: String = door_get(door_port, "/.well-known/acme-challenge/" + token, "localhost");
+        let token_body_at: Int = string_find(served_token, "\r\n\r\n") + 4;
+        let x_t9: Int = check(tally, status_of_raw(served_token) == 200
+            && substring(served_token, token_body_at, len(served_token) - token_body_at) == "Tk_9-xYz.thumbprint",
+            "an ACME challenge token is served from the ACME root, exactly", clip(served_token));
+
+        // Traversal. The plant: a canary in the data directory, three levels above the challenges,
+        // which the climbing path really names.
+        let canary: String = data2 + "/canary.txt";
+        let wrote_canary: Int = file_write(canary, "CANARY-ACME-SECRET");
+        let mutable through: String = "";
+        match file_read_maybe(challenges + "/../../../canary.txt") {
+            Some(t) => { through = t; }
+            None => { }
+        }
+        let x_t10a: Int = check(tally, through == "CANARY-ACME-SECRET",
+            "plant: the challenge directory's ../../../canary.txt really is the data directory's canary", challenges);
+        let climb_raw: String = door_get(door_port, "/.well-known/acme-challenge/../../../canary.txt", "localhost");
+        let climb_enc: String = door_get(door_port, "/.well-known/acme-challenge/..%2F..%2F..%2Fcanary.txt", "localhost");
+        let climb_dot: String = door_get(door_port, "/.well-known/acme-challenge/..", "localhost");
+        let x_t10: Int = check(tally, status_of_raw(climb_raw) == 404 && status_of_raw(climb_enc) == 404
+            && status_of_raw(climb_dot) == 404 && !contains(climb_raw + climb_enc + climb_dot, "CANARY"),
+            "a token that climbs out of the challenge directory is refused, raw or percent-encoded",
+            clip(climb_raw) + " / " + clip(climb_enc));
+
+        // Plain HTTP spoken to the HTTPS port: the handshake fails, and the server serves the next one.
+        let confused: String = raw(tls_port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let after_confused: Capture = curl_https(tls_port, "/api/status", ca_a);
+        let x_t11: Int = check(tally, !contains(confused, "\"bmx\"") && status_of_curl(after_confused) == 200,
+            "plain HTTP to the HTTPS port is not answered as HTTP, and the next visitor is served",
+            clip(confused) + " / " + clip(after_confused.output));
+
+        // A client that starts a ClientHello and stops. TCP_DEFER_ACCEPT lets it through (it sent a
+        // byte), so a worker holds it — for the 5-second handshake bound, while the other serves.
+        match net_connect_ipv4(127, 0, 0, 1, tls_port) {
+            None => { let x_t12: Int = check(tally, false, "the stalled client could connect", ""); }
+            Some(stalled) => {
+                let bounded: Bool = net_set_timeouts(stalled, 15);
+                let opened_at: Int = now_ms();
+                let said: Option<Int> = net_write(stalled, "G");
+                let rested: Bool = os_sleep(300);
+                let beside_at: Int = now_ms();
+                let beside: Capture = curl_https(tls_port, "/api/status", ca_a);
+                let beside_ms: Int = now_ms() - beside_at;
+                let mutable ended: Bool = false;
+                match net_read(stalled, 16) {
+                    None => { ended = false; }
+                    Some(chunk) => { ended = len(chunk) == 0; }
+                }
+                let held_ms: Int = now_ms() - opened_at;
+                let shut: Bool = net_close(stalled);
+                let x_t12: Int = check(tally, status_of_curl(beside) == 200 && beside_ms < 2000,
+                    "while a stalled handshake holds a worker, another visitor is served (in "
+                        + to_string(beside_ms) + " ms)", clip(beside.output));
+                let x_t13: Int = check(tally, ended && held_ms >= 4000 && held_ms < 9000,
+                    "the stalled handshake is cut off by the server after its 5 s bound (at "
+                        + to_string(held_ms) + " ms)", "ended " + to_string(ended));
+            }
+        }
+
+        // Renewal on disk, written the careless way: the chain first, then the key.
+        let before_serial: String = served_serial(tls_port);
+        let x_t14a: Int = check(tally, before_serial == file_serial(ca_a) && len(before_serial) > 7,
+            "plant: the server presents certificate A (" + before_serial + ")", file_serial(ca_a));
+        let chain_first: Capture = os_capture_status("cp " + quoted(ca_b) + " " + quoted(chain));
+        let waited_half: Bool = os_sleep(2500);
+        let half_serial: String = served_serial(tls_port);
+        let x_t14: Int = check(tally, half_serial == file_serial(ca_a),
+            "a half-written renewal (new chain, old key) is refused, and A keeps serving",
+            half_serial + " / " + read_or_empty_log(scratch + "/tls.log"));
+        let key_next: Capture = os_capture_status("cp " + quoted(certs + "/b.key") + " " + quoted(key));
+        let waited_full: Bool = os_sleep(2500);
+        let s1: String = served_serial(tls_port);
+        let s2: String = served_serial(tls_port);
+        let s3: String = served_serial(tls_port);
+        let renewed: Capture = curl_https(tls_port, "/api/status", ca_b);
+        let x_t15: Int = check(tally, s1 == file_serial(ca_b) && s2 == s1 && s3 == s1
+            && status_of_curl(renewed) == 200,
+            "the renewed certificate B is served by every worker, without a restart (" + s1 + ")",
+            s1 + " " + s2 + " " + s3 + " / " + clip(renewed.output));
+        let tls_log: String = read_or_empty_log(scratch + "/tls.log");
+        let x_t16: Int = check(tally, contains(tls_log, "kept the certificate it had")
+            && contains(tls_log, "does not belong") && contains(tls_log, "loaded the renewed certificate"),
+            "the log says the half-written renewal was refused, and then that it was loaded", clip(tls_log));
+    }
+    let tls_stopped: Capture = os_capture_status("kill " + tls_master + " 2>/dev/null; sleep 1.5; true");
+    let tls_left: Capture = os_capture_status("ps -o pid= --ppid " + tls_master + " 2>/dev/null | wc -l");
+    let x_t17: Int = check(tally, string_to_int(string_trim(tls_left.output), 1) == 0,
+        "stopping the TLS master stops its workers and the door's", string_trim(tls_left.output) + " left");
+
+    // --domain: the redirect names the configured domain, whatever Host says.
+    let d_tls: Int = free_port();
+    let d_door: Int = free_port();
+    let d_started: Capture = os_capture_status(quoted(binary) + " --tls-cert " + quoted(chain) + " --tls-key "
+        + quoted(key) + " --https-port " + to_string(d_tls) + " --http-port " + to_string(d_door)
+        + " --domain play.example --workers 1 --data " + quoted(scratch + "/data-domain") + " >"
+        + quoted(scratch + "/domain.log") + " 2>&1 & echo $!");
+    let mutable d_answer: String = "";
+    let mutable d_tries: Int = 0;
+    while d_tries < 50 && status_of_raw(d_answer) != 301 {
+        d_answer = door_get(d_door, "/p?q=1", "evil.example");
+        if status_of_raw(d_answer) != 301 {
+            let slept: Bool = os_sleep(100);
+        }
+        d_tries += 1;
+    }
+    let x_t18: Int = check(tally, raw_header(d_answer, "location") == "https://play.example:" + to_string(d_tls) + "/p?q=1"
+        && !contains(d_answer, "evil"),
+        "with --domain, a redirect names the domain even when Host names another", clip(d_answer));
+    let d_stopped: Capture = os_capture_status("kill " + string_trim(d_started.output) + " 2>/dev/null; true");
+
+    // --acme-only: the bootstrap, before any certificate exists.
+    let a_door: Int = free_port();
+    let a_data: String = scratch + "/data-acme";
+    let a_made: Bool = file_make_directory(a_data + "/acme/.well-known/acme-challenge");
+    let a_wrote: Int = file_write(a_data + "/acme/.well-known/acme-challenge/first-token", "first.thumb");
+    let a_started: Capture = os_capture_status(quoted(binary) + " --acme-only --http-port " + to_string(a_door)
+        + " --data " + quoted(a_data) + " >" + quoted(scratch + "/acme.log") + " 2>&1 & echo $!");
+    let mutable a_token: String = "";
+    let mutable a_tries: Int = 0;
+    while a_tries < 50 && status_of_raw(a_token) != 200 {
+        a_token = door_get(a_door, "/.well-known/acme-challenge/first-token", "play.example");
+        if status_of_raw(a_token) != 200 {
+            let slept: Bool = os_sleep(100);
+        }
+        a_tries += 1;
+    }
+    let a_other: String = door_get(a_door, "/", "play.example");
+    let x_t19: Int = check(tally, status_of_raw(a_token) == 200 && contains(a_token, "first.thumb")
+        && status_of_raw(a_other) == 503 && contains(a_other, "ACME challenges and nothing else"),
+        "--acme-only answers a challenge and refuses everything else with a sentence",
+        clip(a_token) + " / " + clip(a_other) + " / " + read_or_empty_log(scratch + "/acme.log"));
+    let a_stopped: Capture = os_capture_status("kill " + string_trim(a_started.output) + " 2>/dev/null; sleep 1.5; true");
 }
 
 let stopped: Capture = os_capture_status("kill " + master + " 2>/dev/null; sleep 1.5; true");

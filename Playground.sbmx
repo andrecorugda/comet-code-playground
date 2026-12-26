@@ -6,15 +6,16 @@ use "./ui/marks.bx";
 use "./ui/wire.bx";
 use "./ui/samples.bx";
 use "./ui/mine.bx";
+use "./ui/assets.bx";
+use "./ui/share.bx";
 
 // comet's interface: one star component, and nothing else.
 //
 // **There is no JavaScript of comet's own.** The page runs star's published driver, unmodified, and
 // everything comet does is decided here: what a keystroke changes, when a check is sent, how a reply
-// becomes squiggles, what is kept in this browser, what an agent's edit does to the screen. Where the
-// driver cannot do something (the clipboard, a file's bytes, the caret, a modifier key), comet does
-// without it and says so, rather than reaching around star. The list of those is in the report, as
-// star features.
+// becomes squiggles, what is kept in this browser, what an agent's edit does to the screen. The
+// clipboard, a picked or dropped file, the caret, the keyboard shortcuts, the page's address, the
+// splitter's drag and the tab's visibility all come from star 0.3.0's own commands and watches.
 //
 // The tags below are the component's own numbers for "what this reply is". A tag that carries a
 // revision (a check, a debounce tick) lets a stale reply recognise itself and be dropped.
@@ -65,9 +66,33 @@ class Model {
     // written back before then, or a fresh default would overwrite a saved session.
     booted: Bool,
     loaded: Bool,
-    // The editor's width in pixels, set by releasing the splitter; 0 is the default proportion.
+    // The editor's width in pixels, set by dragging the splitter; 0 is the default proportion.
     split: Int,
     resizing: Bool,
+    // Where the drag began, so a press that never moved is a click rather than a resize.
+    drag_from: Int,
+    // A click on the splitter that a second click, soon, turns into a double-click (reset).
+    split_click: Bool,
+    // The page's own origin, from a `Location` watch, so the agent commands name this server.
+    origin: String,
+    // A share link's fragment, held until what this browser kept has loaded, then opened over it.
+    share_in: String,
+    // True for one reply: the share link has been opened, so the address is cleared of it.
+    clear_hash: Bool,
+    // The tab is hidden: the agent feed is not polled.
+    hidden: Bool,
+    // Which keyboard this is, learned from the first Run shortcut: "mac", "pc", or "" not yet known.
+    keys: String,
+    // What was just copied ("command", "json", "share"), shown as Copied until its timer ends.
+    copying: String,
+    copied: String,
+    copied_n: Int,
+    // Uploads in flight, and the id of the file `update` accepted for upload, 0 for none.
+    uploading: Int,
+    upload_go: Int,
+    // The image waiting for the caret to say where it goes, and where the caret goes after an edit.
+    inserting: String,
+    caret: Int,
     // The line a clicked problem points at, lit until the next edit.
     hit: Int,
     mine: [Mine],
@@ -107,9 +132,10 @@ enum Msg {
     Theme,
     Disconnect,
     Clear,
-    ResizeStart,
-    ResizeEnd(String),
-    Dropped,
+    Drag(String),
+    Chosen(String),
+    RemoveAsset(String),
+    Copy(String),
 }
 
 // ---- tags ----------------------------------------------------------------------------------------
@@ -126,16 +152,26 @@ pure function t_live_state() -> Int { return 11; }
 pure function t_escape() -> Int { return 20; }
 pure function t_boot() -> Int { return 30; }
 pure function t_loaded() -> Int { return 31; }
+pure function t_copy() -> Int { return 40; }
+pure function t_upload() -> Int { return 41; }
+pure function t_remove() -> Int { return 42; }
+pure function t_insert_at() -> Int { return 43; }
+pure function t_indent() -> Int { return 44; }
+pure function t_outdent() -> Int { return 45; }
+pure function t_run_key() -> Int { return 46; }
+pure function t_where() -> Int { return 47; }
+pure function t_shown() -> Int { return 48; }
+pure function t_mac() -> Int { return 49; }
+pure function t_pc() -> Int { return 50; }
+pure function t_split_click() -> Int { return 51; }
 pure function t_check(rev: Int) -> Int { return 1000000 + rev; }
 pure function t_debounce(rev: Int) -> Int { return 2000000 + rev; }
 pure function t_notice(n: Int) -> Int { return 3000000 + n; }
+pure function t_copied(n: Int) -> Int { return 4000000 + n; }
 
 // Where this browser keeps comet's state. One key, so a save is one write and can never be half done.
 pure function saved_key() -> String { return "comet.v2"; }
 
-// The public address an agent connects to. **A constant because a star component cannot ask the page
-// where it is served from**: that is a star gap, on the list. Change it here when deploying elsewhere.
-pure function site_origin() -> String { return "https://play.burxt-lang.org"; }
 
 // ---- reading the model ---------------------------------------------------------------------------
 
@@ -220,8 +256,9 @@ pure function asset_reference(m: Model, a: Asset) -> String allocates {
     return ":img: src=" + a.url + " alt=\"" + a.name + "\" :!img:";
 }
 
+// The address an agent connects to: this page's own origin, as the browser reports it.
 pure function mcp_url(m: Model) -> String allocates {
-    return site_origin() + "/mcp/" + m.ws;
+    return m.origin + "/mcp/" + m.ws;
 }
 
 pure function mcp_command(m: Model) -> String allocates {
@@ -302,11 +339,101 @@ pure function asset_named(m: Model, name: String) -> Option<Asset> {
     return Option.None;
 }
 
-// "412,300" → 412: the x of a pointer event's value.
-pure function pointer_x(value: String) -> Int allocates {
-    let at: Int = string_find(value, ",");
-    if at <= 0 { return 0 - 1; }
-    return string_to_int(substring(value, 0, at), 0 - 1);
+// ---- offsets: everything the driver's caret speaks is BYTES, the unit `len` and `substring` count --
+
+// The byte offset where line `n` (from 1) starts.
+pure function line_start(text: String, n: Int) -> Int {
+    let mutable line: Int = 1;
+    let mutable i: Int = 0;
+    while i < len(text) && line < n {
+        if byte_at(text, i) == 10 { line += 1; }
+        i += 1;
+    }
+    return i;
+}
+
+// The byte offset of a diagnostic's line and (character) column.
+pure function offset_of(text: String, line: Int, col: Int) -> Int allocates {
+    let from: Int = line_start(text, line);
+    let mutable upto: Int = from;
+    while upto < len(text) && byte_at(text, upto) != 10 { upto += 1; }
+    return from + byte_of_col(substring(text, from, upto - from), col);
+}
+
+// The offset where the line holding byte `at` starts.
+pure function start_of_line_at(text: String, at: Int) -> Int {
+    let mutable i: Int = at;
+    if i > len(text) { i = len(text); }
+    while i > 0 && byte_at(text, i - 1) != 10 { i -= 1; }
+    return i;
+}
+
+pure function clamp(n: Int, low: Int, high: Int) -> Int {
+    if n < low { return low; }
+    if n > high { return high; }
+    return n;
+}
+
+// `text` with `cut` bytes at `at` replaced by `put`.
+pure function spliced(text: String, at: Int, cut: Int, put: String) -> String allocates {
+    let from: Int = clamp(at, 0, len(text));
+    let upto: Int = clamp(from + cut, from, len(text));
+    return substring(text, 0, from) + put + substring(text, upto, len(text) - upto);
+}
+
+// A delivered number, or `fallback` when the field is empty or not a number.
+pure function field_int(value: String, i: Int, fallback: Int) -> Int allocates {
+    return string_to_int(star_field(value, i), fallback);
+}
+
+pure function distance(a: Int, b: Int) -> Int {
+    if a > b { return a - b; }
+    return b - a;
+}
+
+// The editor's width for a pointer at `x`: the page's 12 px padding and half the 12 px splitter are
+// not the editor. The far limit is CSS's, which knows the window's width.
+pure function split_at(x: Int) -> Int {
+    let w: Int = x - 18;
+    if w < 300 { return 300; }
+    return w;
+}
+
+// The workspace URL of an image, for PUT and DELETE.
+pure function asset_api(m: Model, name: String) -> String allocates {
+    return "/api/workspace/" + m.ws + "/assets/" + name;
+}
+
+// The picked file as `ui/assets.bx` judges it.
+pure function picked_file(f: StarFile) -> Picked allocates {
+    return Picked { index: to_string(f.id), name: f.name, bytes: f.size, kind: string_to_lower_ascii(f.mime) };
+}
+
+pure function upload_name(f: StarFile) -> String allocates {
+    return safe_name(f.name, string_to_lower_ascii(f.mime));
+}
+
+// A share link's fragment, opened over whatever is in the editor — or a sentence saying why not.
+function with_share(m: Model, hash: String) -> Model allocates {
+    let lang: String = hash_param(hash, "lang");
+    if !known_lang(lang) { return noticed(m, "This share link names no language comet knows, so your own code is open instead."); }
+    match share_unpack(hash_param(hash, "src")) {
+        None => { return noticed(m, "This share link is incomplete, so your own code is open instead. Ask for the whole link."); }
+        Some(source) => {
+            let mutable values: String = "";
+            let packed: String = hash_param(hash, "vals");
+            if len(packed) > 0 {
+                match share_unpack(packed) { None => { } Some(v) => { values = v; } }
+            }
+            let mutable n: Model = opened_code(m, lang, string_replace(source, "\r", ""), values, "");
+            n.clear_hash = true;
+            return noticed(n, "Opened a shared " + lang_label(lang) + " program. Your own is under Samples if you saved it.");
+        }
+    }
+}
+
+pure function has_share(hash: String) -> Bool allocates {
+    return len(hash_param(hash, "src")) > 0;
 }
 
 pure function update(msg: Msg, m: Model) -> Model allocates {
@@ -449,15 +576,15 @@ pure function update(msg: Msg, m: Model) -> Model allocates {
                 }
             }
         }
+        // Where the image goes is wherever the caret was LEFT: the click took the focus, the editor kept
+        // its selection. So the caret is asked for, and the text changes when it answers.
         Insert(name) => {
             match asset_named(m, name) {
                 None => { return m; }
                 Some(a) => {
-                    let mutable text: String = source_of(m);
-                    if len(text) > 0 && !string_ends_with(text, "\n") { text = text + "\n"; }
-                    let mutable n: Model = edited(with_source(m, m.lang, text + asset_reference(m, a) + "\n"));
-                    n.mtab = "code";
-                    return noticed(n, "Added " + name + " at the end of your code.");
+                    let mutable n: Model = m;
+                    n.inserting = name;
+                    return n;
                 }
             }
         }
@@ -484,23 +611,59 @@ pure function update(msg: Msg, m: Model) -> Model allocates {
             if !busy(m) { n.run = "idle"; }
             return n;
         }
-        ResizeStart => { let mutable n: Model = m; n.resizing = true; return n; }
-        ResizeEnd(value) => {
+        // `down,x,y`, then `move,x,y` once a frame while the pointer moves, then `up,x,y`. A press that
+        // never moved is a click, and a second click soon after is a double-click: the width resets.
+        Drag(value) => {
+            let parts: [String] = string_split(value, ",");
+            if len(parts) != 3 { return m; }
+            let x: Int = string_to_int(parts[1], 0 - 1);
+            if x < 0 { return m; }
             let mutable n: Model = m;
+            if parts[0] == "down" {
+                n.resizing = true;
+                n.drag_from = x;
+                return n;
+            }
+            if !m.resizing { return m; }
+            let moved: Bool = distance(x, m.drag_from) > 3;
+            if parts[0] == "move" {
+                if moved { n.split = split_at(x); }
+                return n;
+            }
             n.resizing = false;
-            let x: Int = pointer_x(value);
-            // The page's left padding is 12 px; the far limit is CSS's, which knows the window's width.
-            if x > 0 {
-                n.split = x - 12;
-                if n.split < 300 { n.split = 300; }
+            if moved {
+                n.split = split_at(x);
+                n.split_click = false;
+            } else if m.split_click {
+                n.split = 0;
+                n.split_click = false;
+            } else {
+                n.split_click = true;
             }
             return n;
         }
-        Dropped => {
+        // Once per file. star refuses a file over `max-bytes` before reading it, and it still arrives,
+        // so the visitor hears why nothing was added.
+        Chosen(value) => {
+            let f: StarFile = star_file(value);
             let mutable n: Model = m;
+            n.upload_go = 0;
             n.bottom = "assets";
-            n.mtab = "problems";
-            return noticed(n, "comet can't take a dropped file yet. Ask your connected agent to add the image, then click it in Assets.");
+            if f.refused {
+                return noticed(n, f.name + " is larger than 2 MB, so it wasn't added. Export it smaller and try again.");
+            }
+            let why: String = refusal(picked_file(f), len(m.assets) + m.uploading);
+            if len(why) > 0 { return noticed(n, why); }
+            if len(m.ws) == 0 { return noticed(n, "Your workspace is still being set up. Try again in a moment."); }
+            n.upload_go = f.id;
+            n.uploading = m.uploading + 1;
+            return n;
+        }
+        RemoveAsset(name) => { return m; }
+        Copy(what) => {
+            let mutable n: Model = m;
+            n.copying = what;
+            return n;
         }
     }
 }
@@ -522,6 +685,7 @@ pure function saved_text(m: Model) -> String allocates {
     let l: Int = push(f, json_field("split", json_int(m.split)));
     let o: Int = push(f, json_field("opened", json_text(m.opened)));
     let p: Int = push(f, json_field("welcomed", json_truth(m.welcomed)));
+    let q: Int = push(f, json_field("keys", json_text(m.keys)));
     return json_render(json_object(f));
 }
 
@@ -551,6 +715,8 @@ function with_saved(m: Model, text: String) -> Model allocates {
             n.opened = jtext(v, "opened");
             n.welcomed = jbool(v, "welcomed");
             if !n.welcomed { n.sheet = "samples"; }
+            let keys: String = jtext(v, "keys");
+            if keys == "mac" || keys == "pc" { n.keys = keys; }
             return n;
         }
     }
@@ -613,18 +779,45 @@ function commands(msg: Msg, m: Model) -> [StarCmd] allocates {
         RenameDone => { let a: Int = persist(m, out); }
         RenameCancel => { }
         DeleteMine(id) => { let a: Int = persist(m, out); }
+        // The caret goes to the problem's line and column; the line is lit as well, until the next edit.
         Problem(key) => {
-            // The caret cannot be placed from a component (a star gap); the line is lit instead and the
-            // editor takes the focus, so the next keystroke is in the code.
-            let a: Int = push(out, StarCmd.Focus(".ed"));
+            match diag_at(m, key) {
+                None => { }
+                Some(d) => {
+                    let at: Int = offset_of(source_of(m), d.line, d.col);
+                    let a: Int = push(out, StarCmd.Select(".ed", at, at));
+                }
+            }
         }
-        Insert(name) => { let a: Int = persist(m, out); }
+        Insert(name) => {
+            if len(m.inserting) > 0 { let a: Int = push(out, StarCmd.Caret(t_insert_at(), ".ed")); }
+        }
         Theme => { let a: Int = persist(m, out); }
         Disconnect => { let a: Int = persist(m, out); }
         Clear => { }
-        ResizeStart => { }
-        ResizeEnd(value) => { let a: Int = persist(m, out); }
-        Dropped => { }
+        Drag(value) => {
+            if string_starts_with(value, "up,") { let a: Int = persist(m, out); }
+        }
+        // The file goes up as ITSELF, raw bytes under its own type, named by the id it arrived with: the
+        // picture never has to be part of the model.
+        Chosen(value) => {
+            let f: StarFile = star_file(value);
+            if m.upload_go > 0 && m.upload_go == f.id {
+                let a: Int = push(out, StarCmd.Upload(t_upload(), StarMethod.Put, asset_api(m, upload_name(f)), f.id));
+            }
+        }
+        RemoveAsset(name) => {
+            if len(m.ws) > 0 {
+                let a: Int = push(out, StarCmd.Request(t_remove(), StarMethod.Delete, asset_api(m, name), ""));
+            }
+        }
+        Copy(what) => {
+            let mutable text: String = "";
+            if what == "command" { text = mcp_command(m); }
+            if what == "json" { text = mcp_json(m); }
+            if what == "share" { text = share_link(m.origin, m.lang, source_of(m), m.bindings); }
+            if len(text) > 0 { let a: Int = push(out, StarCmd.Copy(t_copy(), text)); }
+        }
     }
     return out;
 }
@@ -667,6 +860,22 @@ function after(tag: Int, m: Model) -> [StarCmd] allocates {
     if tag == t_events() && m.agent_seen {
         let k: Int = persist(m, out);
     }
+    // An edit made at the caret puts the caret where the edit ended.
+    if tag == t_indent() || tag == t_outdent() || tag == t_insert_at() {
+        let l: Int = push(out, StarCmd.Select(".ed", m.caret, m.caret));
+        let o: Int = persist(m, out);
+    }
+    // The shortcut does what the Run button does.
+    if tag == t_run_key() {
+        let more: [StarCmd] = commands(Msg.Run, m);
+        for c in more { let p: Int = push(out, c); }
+    }
+    if tag == t_mac() || tag == t_pc() { let q: Int = persist(m, out); }
+    // A share link that has been opened leaves the address, so a reload keeps the visitor's own edits.
+    if (tag == t_where() || tag == t_loaded()) && m.clear_hash {
+        let r: Int = push(out, StarCmd.Hash(""));
+        let u: Int = persist(m, out);
+    }
     return out;
 }
 
@@ -685,15 +894,33 @@ pure function watch(m: Model) -> [StarWatch] allocates {
     if m.run == "running" {
         let b: Int = push(out, StarWatch.Every(t_run_tick(), 400));
     }
-    if m.agent && len(m.ws) > 0 {
+    // The agent feed is polled only while someone can see it: the poll stops because the state says so.
+    if m.agent && len(m.ws) > 0 && !m.hidden {
         let c: Int = push(out, StarWatch.Every(t_events_tick(), 1500));
     }
     if len(m.notice) > 0 {
         let d: Int = push(out, StarWatch.Every(t_notice(m.notice_n), 3200));
     }
-    if len(m.sheet) > 0 || m.resizing {
+    if len(m.sheet) > 0 || len(m.renaming) > 0 {
         let e: Int = push(out, StarWatch.Key(t_escape(), "Escape"));
     }
+    if len(m.copied) > 0 {
+        let f: Int = push(out, StarWatch.Every(t_copied(m.copied_n), 1600));
+    }
+    if m.split_click {
+        let g: Int = push(out, StarWatch.Every(t_split_click(), 450));
+    }
+    // Tab and Shift+Tab are claimed inside the editor only, so Tab still moves focus everywhere else.
+    let h: Int = push(out, StarWatch.Claim(t_indent(), ".ed", "Tab"));
+    let i: Int = push(out, StarWatch.Claim(t_outdent(), ".ed", "Shift+Tab"));
+    let j: Int = push(out, StarWatch.Claim(t_run_key(), "", "Mod+Enter"));
+    // Which key Mod is cannot be asked; the first Run shortcut says, and the tooltips follow.
+    if len(m.keys) == 0 {
+        let k: Int = push(out, StarWatch.Key(t_mac(), "Meta+Enter"));
+        let l: Int = push(out, StarWatch.Key(t_pc(), "Ctrl+Enter"));
+    }
+    let o: Int = push(out, StarWatch.Location(t_where()));
+    let p: Int = push(out, StarWatch.Visibility(t_shown()));
     return out;
 }
 
@@ -736,7 +963,22 @@ function arrived(tag: Int, value: String, m: Model) -> Model allocates {
         return n;
     }
     if tag == t_loaded() {
-        return edited(with_saved(m, value));
+        let mutable n: Model = edited(with_saved(m, value));
+        n.clear_hash = false;
+        // A share link that arrived before the saved state opens now, over it.
+        if len(m.share_in) > 0 {
+            n = with_share(n, m.share_in);
+            n.share_in = "";
+        }
+        return n;
+    }
+    if tag >= 4000000 {
+        if tag == t_copied(m.copied_n) {
+            let mutable n: Model = m;
+            n.copied = "";
+            return n;
+        }
+        return m;
     }
     if tag == t_debounce(m.rev) {
         let mutable n: Model = m;
@@ -771,6 +1013,115 @@ function arrived(tag: Int, value: String, m: Model) -> Model allocates {
                     n.check_ms = jint(v, "ms", 0);
                 }
             }
+        }
+        return n;
+    }
+    if tag == t_copy() {
+        let mutable n: Model = m;
+        if value == "copied" {
+            n.copied = m.copying;
+            n.copied_n = m.copied_n + 1;
+            return n;
+        }
+        return noticed(n, "Your browser didn't let comet copy. Select the text and copy it yourself.");
+    }
+    if tag == t_upload() {
+        let mutable n: Model = m;
+        n.uploading = m.uploading - 1;
+        if n.uploading < 0 { n.uploading = 0; }
+        match json_parse(value) {
+            Error(e) => { return noticed(n, failure_of(value)); }
+            Ok(v) => {
+                let name: String = jtext(v, "name");
+                if jhas(v, "error") || len(name) == 0 { return noticed(n, failure_of(value)); }
+                let mutable list: [Asset] = [];
+                for a in m.assets { if a.name != name { let x: Int = push(list, a); } }
+                let y: Int = push(list, Asset { name: name, url: jtext(v, "url"), bytes: jint(v, "bytes", 0),
+                    kind: jtext(v, "type") });
+                n.assets = list;
+                return noticed(n, "Added " + name + ". Click it to put it in your code at the caret.");
+            }
+        }
+    }
+    if tag == t_remove() {
+        match json_parse(value) {
+            Error(e) => { return noticed(m, failure_of(value)); }
+            Ok(v) => {
+                let name: String = jtext(v, "deleted");
+                if len(name) == 0 { return noticed(m, failure_of(value)); }
+                let mutable n: Model = m;
+                let mutable list: [Asset] = [];
+                for a in m.assets { if a.name != name { let x: Int = push(list, a); } }
+                n.assets = list;
+                return noticed(n, "Deleted " + name + ".");
+            }
+        }
+    }
+    // The caret's answer: `start<TAB>end`, in bytes. The image's reference replaces the selection.
+    if tag == t_insert_at() {
+        match asset_named(m, m.inserting) {
+            None => { return m; }
+            Some(a) => {
+                let text: String = source_of(m);
+                let at: Int = clamp(field_int(value, 0, len(text)), 0, len(text));
+                let upto: Int = clamp(field_int(value, 1, at), at, len(text));
+                let put: String = asset_reference(m, a);
+                let mutable n: Model = edited(with_source(m, m.lang, spliced(text, at, upto - at, put)));
+                n.caret = at + len(put);
+                n.inserting = "";
+                n.mtab = "code";
+                n.agent_note = "";
+                return n;
+            }
+        }
+    }
+    // A claimed key: the key, then the editor's selection, `Tab<TAB>start<TAB>end`.
+    if tag == t_indent() {
+        let text: String = source_of(m);
+        let at: Int = clamp(field_int(value, 1, 0), 0, len(text));
+        let upto: Int = clamp(field_int(value, 2, at), at, len(text));
+        let mutable n: Model = edited(with_source(m, m.lang, spliced(text, at, upto - at, "    ")));
+        n.caret = at + 4;
+        n.agent_note = "";
+        return n;
+    }
+    if tag == t_outdent() {
+        let text: String = source_of(m);
+        let caret: Int = clamp(field_int(value, 1, 0), 0, len(text));
+        let at: Int = start_of_line_at(text, caret);
+        let mutable cut: Int = 0;
+        while cut < 4 && at + cut < len(text) && byte_at(text, at + cut) == 32 { cut += 1; }
+        let mutable n: Model = m;
+        if cut > 0 { n = edited(with_source(m, m.lang, spliced(text, at, cut, ""))); }
+        n.caret = caret - cut;
+        if n.caret < at { n.caret = at; }
+        return n;
+    }
+    if tag == t_run_key() { return update(Msg.Run, m); }
+    if tag == t_mac() || tag == t_pc() {
+        let mutable n: Model = m;
+        if tag == t_mac() { n.keys = "mac"; } else { n.keys = "pc"; }
+        return n;
+    }
+    if tag == t_split_click() {
+        let mutable n: Model = m;
+        n.split_click = false;
+        return n;
+    }
+    if tag == t_shown() {
+        let mutable n: Model = m;
+        n.hidden = value == "hidden";
+        return n;
+    }
+    // Where the page is: once when the watch starts, and whenever the address changes.
+    if tag == t_where() {
+        let here: StarLocation = star_location(value);
+        let mutable n: Model = m;
+        n.origin = here.origin;
+        n.clear_hash = false;
+        if has_share(here.hash) {
+            if m.loaded { return with_share(n, here.hash); }
+            n.share_in = here.hash;
         }
         return n;
     }
@@ -975,6 +1326,20 @@ pure function to_text(m: Model) -> String allocates {
     let f5: Int = push(f, json_field("rename_draft", json_text(m.rename_draft)));
     let f6: Int = push(f, json_field("opened", json_text(m.opened)));
     let f7: Int = push(f, json_field("welcomed", json_truth(m.welcomed)));
+    let g1: Int = push(f, json_field("drag_from", json_int(m.drag_from)));
+    let g2: Int = push(f, json_field("split_click", json_truth(m.split_click)));
+    let g3: Int = push(f, json_field("origin", json_text(m.origin)));
+    let g4: Int = push(f, json_field("share_in", json_text(m.share_in)));
+    let g5: Int = push(f, json_field("clear_hash", json_truth(m.clear_hash)));
+    let g6: Int = push(f, json_field("hidden", json_truth(m.hidden)));
+    let g7: Int = push(f, json_field("keys", json_text(m.keys)));
+    let g8: Int = push(f, json_field("copying", json_text(m.copying)));
+    let g9: Int = push(f, json_field("copied", json_text(m.copied)));
+    let h1: Int = push(f, json_field("copied_n", json_int(m.copied_n)));
+    let h2: Int = push(f, json_field("uploading", json_int(m.uploading)));
+    let h3: Int = push(f, json_field("upload_go", json_int(m.upload_go)));
+    let h4: Int = push(f, json_field("inserting", json_text(m.inserting)));
+    let h5: Int = push(f, json_field("caret", json_int(m.caret)));
     return json_render(json_object(f));
 }
 
@@ -1043,6 +1408,20 @@ function from_text(text: String) -> Model allocates {
         rename_draft: jtext(v, "rename_draft"),
         opened: jtext(v, "opened"),
         welcomed: jbool(v, "welcomed"),
+        drag_from: jint(v, "drag_from", 0),
+        split_click: jbool(v, "split_click"),
+        origin: jtext(v, "origin"),
+        share_in: jtext(v, "share_in"),
+        clear_hash: jbool(v, "clear_hash"),
+        hidden: jbool(v, "hidden"),
+        keys: jtext(v, "keys"),
+        copying: jtext(v, "copying"),
+        copied: jtext(v, "copied"),
+        copied_n: jint(v, "copied_n", 0),
+        uploading: jint(v, "uploading", 0),
+        upload_go: jint(v, "upload_go", 0),
+        inserting: jtext(v, "inserting"),
+        caret: jint(v, "caret", 0),
     };
 }
 
@@ -1065,12 +1444,30 @@ pure function row_class(m: Model, n: Int) -> String {
     return "r";
 }
 
-// **The leading newline is deliberate.** An HTML parser drops ONE newline straight after `<textarea>`,
-// so code that begins with a blank line would lose it on every paint, and the reconciler would then
-// write the shortened text back over what the person typed. Giving the parser a newline to drop keeps
-// the code exact, in Burxt, without touching the driver.
-pure function field_text(text: String) -> String allocates {
-    return "\n" + text;
+// The keyboard shortcut for this keyboard, or both while it is not yet known.
+pure function keys_for(m: Model, mac: String, pc: String) -> String allocates {
+    if m.keys == "mac" { return mac; }
+    if m.keys == "pc" { return pc; }
+    return mac + " or " + pc;
+}
+
+pure function run_title(m: Model) -> String allocates {
+    return "Run (" + keys_for(m, "⌘↩", "Ctrl+Enter") + ")";
+}
+
+pure function copy_label(m: Model, what: String) -> String {
+    if m.copied == what { return "Copied"; }
+    return "Copy";
+}
+
+pure function copy_class(m: Model, what: String) -> String {
+    if m.copied == what { return "btn small copy done"; }
+    return "btn small copy";
+}
+
+pure function share_label(m: Model) -> String {
+    if m.copied == "share" { return "Link copied"; }
+    return "Share";
 }
 
 class Problem {
@@ -1135,6 +1532,8 @@ pure function run_label(m: Model) -> String allocates {
     if m.run == "done" {
         if m.timed_out { return "Timed out after " + ms_label(m.run_ms); }
         if m.lang == "star" { return "Built in " + ms_label(m.run_ms); }
+        // No exit status means the program never started: it did not compile, or there is no sandbox.
+        if m.exit < 0 { return "Didn't run"; }
         return "Ran in " + ms_label(m.run_ms) + " · exit " + to_string(m.exit);
     }
     return "Not run yet";
@@ -1142,7 +1541,7 @@ pure function run_label(m: Model) -> String allocates {
 
 pure function run_class(m: Model) -> String allocates {
     if busy(m) { return "stat busy"; }
-    if m.run == "failed" || m.timed_out || (m.run == "done" && m.exit > 0) { return "stat bad"; }
+    if m.run == "failed" || m.timed_out || (m.run == "done" && m.exit != 0 && m.lang != "star") { return "stat bad"; }
     if m.run == "done" { return "stat good"; }
     return "stat idle";
 }
@@ -1268,7 +1667,7 @@ pure function filebar_name(m: Model) -> String allocates {
             :!span:
         :!if:
         :if: model.lang != "bmx" && !busy(model)
-            :button: class="btn primary run" title="Run" on:click=Msg.Run
+            :button: class="btn primary run" title={{ run_title(model) }} on:click=Msg.Run
                 :span: class="i i-play" aria-hidden=true child={} :!span:
                 :span: class=lbl child=Run :!span:
             :!button:
@@ -1282,7 +1681,7 @@ pure function filebar_name(m: Model) -> String allocates {
     :!div:
 :!header:
 
-:main: class=work style={{ work_style(model) }} on:drop=Msg.Dropped
+:main: class=work style={{ work_style(model) }} max-bytes=2097152 on:file=Msg.Chosen(value)
     :section: class=left aria-label="Editor"
         :div: class=filebar
             :span: class=file child={filebar_name(model)} :!span:
@@ -1290,6 +1689,10 @@ pure function filebar_name(m: Model) -> String allocates {
                 :span: class=agent-chip child={model.agent_note} :!span:
             :!if:
             :span: class=grow child={} :!span:
+            :button: class={{ on(model.copied == "share", "btn ghost small share") }} title="Copy a link that opens this code" on:click=Msg.Copy("share")
+                :span: class="i i-share" aria-hidden=true child={} :!span:
+                :span: class=lbl child={share_label(model)} :!span:
+            :!button:
             :button: class="btn ghost small" title="Keep this code under My samples, in this browser" on:click=Msg.SaveAs
                 :span: class="i i-save" aria-hidden=true child={} :!span:
                 :span: class=lbl child="Save as sample" :!span:
@@ -1309,7 +1712,7 @@ pure function filebar_name(m: Model) -> String allocates {
                         :!div:
                     :!for:
                 :!pre:
-                :textarea: class=ed spellcheck=false autocomplete=off autocapitalize=off aria-label="Code editor" child={field_text(source_of(model))} on:input=Msg.Edited(value)
+                :textarea: class=ed spellcheck=false autocomplete=off autocapitalize=off aria-label="Code editor" child={source_of(model)} on:input=Msg.Edited(value)
                 :!textarea:
             :!div:
         :!div:
@@ -1347,18 +1750,26 @@ pure function filebar_name(m: Model) -> String allocates {
             :!if:
             :if: model.bottom == "assets"
                 :div: class="dock-body assets"
-                    :div: class="asset note"
+                    :label: class="asset note add" title="Choose images to add, up to 2 MB each"
                         :span: class="i i-image" aria-hidden=true child={} :!span:
-                        :span: class=an child="Images come from your agent" :!span:
-                        :span: class=as child="Ask it to add one. Click an image to use it in your code." :!span:
-                    :!div:
+                        :span: class=an child="Add an image" :!span:
+                        :span: class=as child="Choose one, or drop it anywhere on the editor. Click an image to put it in your code." :!span:
+                        :input: class=pick type=file accept=image/* multiple max-bytes=2097152 on:file=Msg.Chosen(value) :!input:
+                    :!label:
+                    :if: model.uploading > 0
+                        :div: class="asset note busy"
+                            :span: class=spinner aria-hidden=true child={} :!span:
+                            :span: class=as child="Uploading…" :!span:
+                        :!div:
+                    :!if:
                     :for: a in model.assets key a.name
                         :div: class=asset
-                            :button: class=thumb title="Add to your code" on:click=Msg.Insert(key)
+                            :button: class=thumb title="Put it in your code at the caret" on:click=Msg.Insert(key)
                                 :img: src={{ a.url }} alt={{ a.name }} loading=lazy :!img:
                                 :span: class=an child={a.name} :!span:
                                 :span: class=as child={size_label(a.bytes)} :!span:
                             :!button:
+                            :button: class=del title="Delete this image" aria-label={{ "Delete " + a.name }} child=× on:click=Msg.RemoveAsset(key) :!button:
                         :!div:
                     :!for:
                 :!div:
@@ -1366,7 +1777,7 @@ pure function filebar_name(m: Model) -> String allocates {
         :!div:
     :!section:
 
-    :div: class=splitter role=separator aria-orientation=vertical title="Drag to resize the editor" child={} on:pointerdown=Msg.ResizeStart :!div:
+    :div: class=splitter role=separator aria-orientation=vertical title="Drag to resize · double-click to reset" child={} on:track=Msg.Drag(value) :!div:
 
     :section: class=right aria-label="Result"
         :div: class=pane-tabs role=tablist
@@ -1467,7 +1878,7 @@ pure function filebar_name(m: Model) -> String allocates {
         :if: model.pane == "values" && model.lang == "bmx"
             :div: class=values
                 :p: class=values-help child={"Each name fills the \{\{ slot \}\} of the same name. Text, numbers and true/false."} :!p:
-                :textarea: class=vals spellcheck=false aria-label="Values, as JSON" child={field_text(model.bindings)} on:input=Msg.Bound(value)
+                :textarea: class=vals spellcheck=false aria-label="Values, as JSON" child={model.bindings} on:input=Msg.Bound(value)
                 :!textarea:
             :!div:
         :!if:
@@ -1504,7 +1915,7 @@ pure function filebar_name(m: Model) -> String allocates {
     :div: class="sheet samples" role=dialog aria-label="Samples"
         :div: class=sheet-head
             :h2: child=Samples :!h2:
-            :button: class="btn icon" aria-label="Close" child=× on:click=Msg.Close :!button:
+            :button: class="btn icon" aria-label="Close" title="Close (Esc)" child=× on:click=Msg.Close :!button:
         :!div:
         :p: class=sheet-sub child="Start at 1. Each sample teaches one thing, and the last in each language is a real small program. Opening one replaces the code in that language." :!p:
         :div: class=ex-cols
@@ -1610,7 +2021,7 @@ pure function filebar_name(m: Model) -> String allocates {
     :div: class="sheet save-sheet" role=dialog aria-label="Save as sample"
         :div: class=sheet-head
             :h2: child="Save as sample" :!h2:
-            :button: class="btn icon" aria-label="Close" child=× on:click=Msg.Close :!button:
+            :button: class="btn icon" aria-label="Close" title="Close (Esc)" child=× on:click=Msg.Close :!button:
         :!div:
         :p: class=sheet-sub child={"Keeps this " + lang_label(model.lang) + " code under My samples, so you can come back to it."} :!p:
         :form: class=save-form on:submit=Msg.SaveNamed
@@ -1625,7 +2036,7 @@ pure function filebar_name(m: Model) -> String allocates {
     :div: class="sheet agent-sheet" role=dialog aria-label="Connect your agent"
         :div: class=sheet-head
             :h2: child="Connect your agent" :!h2:
-            :button: class="btn icon" aria-label="Close" child=× on:click=Msg.Close :!button:
+            :button: class="btn icon" aria-label="Close" title="Close (Esc)" child=× on:click=Msg.Close :!button:
         :!div:
         :p: class=sheet-sub child="Let Claude Code, Cursor or any MCP client write, check and run code in this playground, and add images. You watch it happen here, live. Your agent runs on your own account." :!p:
         :div: class={{ agent_class(model) + " status-row" }}
@@ -1637,15 +2048,21 @@ pure function filebar_name(m: Model) -> String allocates {
                 :span: child="Listening… run the command below, then ask your agent to write something in comet." :!span:
             :!if:
         :!div:
-        :if: len(model.ws) == 0
+        :if: len(model.ws) == 0 || len(model.origin) == 0
             :p: class="quiet" child="Setting up your workspace…" :!p:
         :!if:
-        :if: len(model.ws) > 0
+        :if: len(model.ws) > 0 && len(model.origin) > 0
             :h3: child="Claude Code" :!h3:
-            :pre: class=copybox child={mcp_command(model)} :!pre:
+            :div: class=copywrap
+                :pre: class=copybox child={mcp_command(model)} :!pre:
+                :button: class={{ copy_class(model, "command") }} title="Copy the command" child={copy_label(model, "command")} on:click=Msg.Copy("command") :!button:
+            :!div:
             :h3: child="Other clients" :!h3:
-            :pre: class="copybox tall" child={mcp_json(model)} :!pre:
-            :p: class=fine child="Select the text and copy it. This address belongs to this browser's workspace: anyone holding it can write here, so give it only to your own tools." :!p:
+            :div: class=copywrap
+                :pre: class="copybox tall" child={mcp_json(model)} :!pre:
+                :button: class={{ copy_class(model, "json") }} title="Copy the configuration" child={copy_label(model, "json")} on:click=Msg.Copy("json") :!button:
+            :!div:
+            :p: class=fine child="This address belongs to this browser's workspace: anyone holding it can write here, so give it only to your own tools." :!p:
         :!if:
         :div: class=sheet-foot
             :if: model.agent
@@ -1654,10 +2071,6 @@ pure function filebar_name(m: Model) -> String allocates {
             :button: class="btn primary" child=Done on:click=Msg.Close :!button:
         :!div:
     :!div:
-:!if:
-
-:if: model.resizing
-    :div: class=resize-cover title="Release to set the editor's width" child={} on:pointerup=Msg.ResizeEnd(value) :!div:
 :!if:
 
 :if: len(model.notice) > 0

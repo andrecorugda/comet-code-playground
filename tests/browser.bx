@@ -1,101 +1,35 @@
-// The playground, in a real browser.
+// The playground, in a real browser, driven by real input.
 //
+//     BURXT_LIB=$HOME/burxt/lib burxt build service/comet.bx -o comet -lssl -lcrypto   # see tests/server.bx
 //     burxt build tests/browser.bx -o comet-browser
-//     timeout 90 ./comet-browser
-//     timeout 90 ./comet-browser --prove-it     # the negative control
+//     timeout 180 ./comet-browser                 # COMET_BINARY=… to test another server binary
+//     timeout 180 ./comet-browser --prove-it      # the negative control: every check must fail
 //
-// **A claim about a browser is checked in a browser.** Everything under this repository could be
-// asserted without one — the wasm instantiates, the generator answers, `render` escapes — and all of it
-// would still be worthless if the page could not mount. BMX shipped exactly that: `reference/bmx.js`
-// passed its whole conformance suite in node while a bare `process.argv[1]` made the module
-// unimportable in a browser, so it threw `ReferenceError: process is not defined` before one export was
-// reachable. Their portability test was *named* for the question and asked a narrower one.
+// **A claim about a browser is checked in a browser.** And a claim about a click is checked with a
+// click: star 0.2.0 ran a button's handler on every pointer event, and that was invisible to any test
+// that dispatched a `click` event at an element — the bug was in WHICH events reached the handler, and
+// a synthetic event skips the question. So this drives Chrome the way a person does, through the
+// DevTools protocol's `Input` domain: the mouse moves, presses and releases at a point on the screen,
+// keys go down and up, text is inserted as a keyboard would. Chrome decides what was hit.
 //
-// ---- this was 146 lines of JavaScript, and the reason it could be Burxt -------------------------
+// ---- why this is Burxt and talks to Chrome directly ---------------------------------------------
 //
-// The shape looked node-shaped: serve the page, launch a browser, receive the page's own report, resolve
-// when it arrives. Two of those three are why it looked impossible, and both were wrong.
+// The page has no JavaScript of comet's own any more, so the old arrangement — the page POSTing a
+// report to `/report` — has nothing left to send it. What remains is the DevTools protocol, which is
+// JSON over a WebSocket. A WebSocket CLIENT is small: one HTTP upgrade, then frames whose header is two
+// to ten bytes. `std/net` connects and reads and writes bytes, which is all it needs; a String carries
+// arbitrary bytes once built from them. No node, no Playwright, no puppeteer.
 //
-// **Chrome is a BINARY.** It was already driven as one here — `--headless` and a URL, no puppeteer,
-// because a sibling needed puppeteer as a module and could not run on this machine. `os_capture_status`
-// launches a binary.
+// The one place this reads the page rather than acting on it is `Runtime.evaluate`, to LOOK: what the
+// editor holds, where its caret is, what a label says. Every action is input.
 //
-// **And `HttpResponse.body` being a `String` does not rule out serving a `.wasm`.** A Burxt String is
-// UTF-8, so that reads as a type-level no. The validation lives at `file_read`, which refuses non-text
-// at the door; `from_bytes` takes arbitrary bytes, 0x00 and 0xFF included, and nothing downstream
-// re-checks. Measured before this was written: an 83,629-byte module served through `http_serve` and
-// fetched back with a matching sha256, which also exercises `net_write`'s partial-write path. **Do not
-// infer a missing capability from a type.**
-//
-// ---- the one thing that is genuinely different from the JavaScript -----------------------------
-//
-// node served the page and received the report in ONE process, because its server is asynchronous.
-// `http_serve_one` blocks on `accept`, so this cannot. **That turns out to be the right shape rather
-// than a limitation:** Chrome is launched into the background first, and then this blocks on accept in a
-// loop until the page POSTs to `/report`. The browser is in another process, which is the same
-// arrangement the JavaScript's own comment says a shell would give it — and star's gallery hit the
-// mirror image, where a synchronous child inside the serving process deadlocked and sixteen timeouts all
-// looked like pages that would not settle.
-//
-// **The report arrives through a file rather than a variable**, because a `Handler` method cannot take a
-// `mutable` parameter and cannot mutate `self`. The handler writes the POST body where the loop can see
-// it. That is a smaller price than it sounds: it also means a run that dies mid-report leaves the
-// evidence on disk.
-//
-// **The deadline belongs to the caller.** `accept` blocks forever if Chrome dies without reporting, so
-// this is invoked under `timeout`, exactly as star's `drive-lsp.bx` invokes the language server. A
-// passing check that never returns is indistinguishable from a broken one — the JavaScript learned that
-// when `server.close()` waited on keep-alive sockets a headless browser holds open indefinitely.
+// **The deadline belongs to the caller.** A socket read blocks, so this runs under `timeout`, as the
+// old version did.
 use "std/files.bx";
 use "std/string.bx";
 use "std/json.bx";
-use "std/http.bx";
 use "std/net.bx";
 use "std/os.bx";
-
-class Site { root: String, report: String }
-
-pure function content_type(path: String) -> String {
-    if string_ends_with(path, ".html") { return "text/html; charset=utf-8"; }
-    if string_ends_with(path, ".js") { return "text/javascript; charset=utf-8"; }
-    if string_ends_with(path, ".mjs") { return "text/javascript; charset=utf-8"; }
-    if string_ends_with(path, ".css") { return "text/css; charset=utf-8"; }
-    // **A wasm served as octet-stream fails in the browser and not here.**
-    // `WebAssembly.instantiateStreaming` refuses anything that is not `application/wasm`, so a wrong
-    // content type is a page that loads and a module that never instantiates.
-    if string_ends_with(path, ".wasm") { return "application/wasm"; }
-    return "application/octet-stream";
-}
-
-implement Handler for Site {
-    function (self) handle(request: HttpRequest) -> HttpResponse allocates touches files {
-        let mutable headers: [HttpHeader] = [];
-        if request.path == "/report" {
-            let wrote: Int = file_write(self.report, request.body);
-            return HttpResponse { status: 204, headers: headers, body: "" };
-        }
-        let mutable path: String = request.path;
-        if string_starts_with(path, "/") {
-            path = substring(path, 1, len(path) - 1);
-        }
-        if len(path) == 0 {
-            path = "index.html";
-        }
-        if string_find(path, "..") >= 0 {
-            return HttpResponse { status: 403, headers: headers, body: "no" };
-        }
-        match file_read_bytes(self.root + "/" + path) {
-            None => {
-                return HttpResponse { status: 404, headers: headers, body: "no" };
-            }
-            Some(bytes) => {
-                let h: Int = push(headers,
-                    HttpHeader { name: "content-type", value: content_type(path) });
-                return HttpResponse { status: 200, headers: headers, body: from_bytes(bytes) };
-            }
-        }
-    }
-}
 
 class Tally { ran: Int, broken: Int }
 
@@ -111,8 +45,7 @@ function check(mutable tally: Tally, ok: Bool, name: String, detail: String) -> 
     return 1;
 }
 
-// A CI runner has one on PATH; this machine has them in a cache. Both, because a tool that only works
-// where it was written is a tool nobody else runs.
+// A CI runner has one on PATH; this machine may have one in a cache.
 function find_chrome() -> String allocates touches commands, files, input {
     let mutable names: [String] = [];
     let a: Int = push(names, "google-chrome");
@@ -133,311 +66,577 @@ function find_chrome() -> String allocates touches commands, files, input {
     return string_trim(cached.output);
 }
 
-pure function field_of(value: Json, name: String) -> Json {
-    match value {
-        Object(fields) => {
-            let mutable i: Int = 0;
-            while i < len(fields) {
-                if fields[i].name == name {
-                    return fields[i].value;
-                }
-                i += 1;
-            }
-            return Json.Null;
-        }
-        Null => { return Json.Null; }
-        Truth(b) => { return Json.Null; }
-        Number(n) => { return Json.Null; }
-        Text(s) => { return Json.Null; }
-        List(items) => { return Json.Null; }
+pure function contains(haystack: String, needle: String) -> Bool {
+    return string_find(haystack, needle) >= 0;
+}
+
+pure function q(text: String) -> String allocates {
+    return json_render(json_text(text));
+}
+
+pure function field(v: Json, name: String) -> Json {
+    match json_at(v, name) {
+        None => { return Json.Null; }
+        Some(x) => { return x; }
     }
 }
 
-pure function text_of(value: Json) -> String {
-    match value {
+pure function text_of(v: Json) -> String {
+    match v {
         Text(s) => { return s; }
-        Null => { return ""; }
-        Truth(b) => { return ""; }
         Number(n) => { return n; }
+        Truth(b) => { if b { return "true"; } return "false"; }
+        Null => { return ""; }
         List(items) => { return ""; }
         Object(f) => { return ""; }
     }
 }
 
-pure function truth_of(value: Json) -> Bool {
-    match value {
-        Truth(b) => { return b; }
-        Null => { return false; }
-        Number(n) => { return false; }
-        Text(s) => { return false; }
-        List(items) => { return false; }
-        Object(f) => { return false; }
-    }
-}
+// ---- a WebSocket client, just enough for the DevTools protocol ----------------------------------
 
-function names_in(value: Json, mutable into: [String]) -> Int {
-    match value {
-        List(items) => {
-            let mutable i: Int = 0;
-            while i < len(items) {
-                let x: Int = push(into, text_of(items[i]));
-                i += 1;
-            }
-            return len(items);
+class Cdp { fd: Int, buffer: String, next: Int, alive: Bool }
+
+// One text frame. A client MUST mask; a mask of four zero bytes is a mask, and leaves the payload as it is.
+pure function frame(payload: String) -> String allocates {
+    let n: Int = len(payload);
+    let mutable head: String = byte_as_string(129);
+    if n < 126 {
+        head = head + byte_as_string(128 + n);
+    } else if n < 65536 {
+        head = head + byte_as_string(254) + byte_as_string(divide_floor(n, 256)) + byte_as_string(remainder(n, 256));
+    } else {
+        head = head + byte_as_string(255);
+        let mutable shift: Int = 7;
+        while shift >= 0 {
+            let mutable part: Int = n;
+            let mutable k: Int = 0;
+            while k < shift { part = divide_floor(part, 256); k += 1; }
+            head = head + byte_as_string(remainder(part, 256));
+            shift -= 1;
         }
-        Null => { return 0; }
-        Truth(b) => { return 0; }
-        Number(n) => { return 0; }
-        Text(s) => { return 0; }
-        Object(f) => { return 0; }
     }
+    return head + byte_as_string(0) + byte_as_string(0) + byte_as_string(0) + byte_as_string(0) + payload;
 }
 
-pure function has(list: [String], want: String) -> Bool {
-    let mutable i: Int = 0;
-    while i < len(list) {
-        if list[i] == want {
+function fill(mutable cdp: Cdp) -> Bool touches network {
+    match net_read(cdp.fd, 1048576) {
+        None => { cdp.alive = false; return false; }
+        Some(more) => {
+            if len(more) == 0 { cdp.alive = false; return false; }
+            cdp.buffer = cdp.buffer + more;
             return true;
         }
-        i += 1;
+    }
+}
+
+// The next whole message from Chrome, continuation frames joined. The empty String when the socket died.
+function next_message(mutable cdp: Cdp) -> String allocates touches network {
+    let mutable message: String = "";
+    while cdp.alive {
+        while len(cdp.buffer) < 2 { if !fill(cdp) { return ""; } }
+        let first: Int = byte_at(cdp.buffer, 0);
+        let mutable size: Int = remainder(byte_at(cdp.buffer, 1), 128);
+        let mutable at: Int = 2;
+        if size == 126 {
+            while len(cdp.buffer) < 4 { if !fill(cdp) { return ""; } }
+            size = byte_at(cdp.buffer, 2) * 256 + byte_at(cdp.buffer, 3);
+            at = 4;
+        } else if size == 127 {
+            while len(cdp.buffer) < 10 { if !fill(cdp) { return ""; } }
+            size = 0;
+            let mutable k: Int = 2;
+            while k < 10 { size = size * 256 + byte_at(cdp.buffer, k); k += 1; }
+            at = 10;
+        }
+        while len(cdp.buffer) < at + size { if !fill(cdp) { return ""; } }
+        message = message + substring(cdp.buffer, at, size);
+        cdp.buffer = substring(cdp.buffer, at + size, len(cdp.buffer) - at - size);
+        // FIN set: the message is whole.
+        if first >= 128 { return message; }
+    }
+    return message;
+}
+
+function connect_cdp(port: Int, path: String) -> Option<Cdp> allocates touches network, input {
+    match net_connect_ipv4(127, 0, 0, 1, port) {
+        None => { return Option.None; }
+        Some(fd) => {
+            let hello: String = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + to_string(port)
+                + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: Y29tZXQtYnJvd3Nlci10ZXN0\r\nSec-WebSocket-Version: 13\r\n\r\n";
+            match net_write(fd, hello) {
+                None => { return Option.None; }
+                Some(n) => { }
+            }
+            let mutable cdp: Cdp = Cdp { fd: fd, buffer: "", next: 1, alive: true };
+            while string_find(cdp.buffer, "\r\n\r\n") < 0 {
+                if !fill(cdp) { return Option.None; }
+            }
+            if !contains(cdp.buffer, " 101 ") { return Option.None; }
+            let end: Int = string_find(cdp.buffer, "\r\n\r\n") + 4;
+            cdp.buffer = substring(cdp.buffer, end, len(cdp.buffer) - end);
+            return Option.Some(cdp);
+        }
+    }
+}
+
+// Sends one command and answers its `result`, skipping the events Chrome sends meanwhile. An `error`
+// answers Null and is printed, because a protocol error is a defect in this file, not in the page.
+function call(mutable cdp: Cdp, method: String, params: String) -> Json allocates touches network {
+    let id: Int = cdp.next;
+    cdp.next = id + 1;
+    let sent: Option<Int> = net_write(cdp.fd, frame("\{\"id\":" + to_string(id) + ",\"method\":" + q(method)
+        + ",\"params\":" + params + "\}"));
+    while cdp.alive {
+        let text: String = next_message(cdp);
+        if len(text) == 0 { return Json.Null; }
+        match json_parse(text) {
+            Error(e) => { }
+            Ok(v) => {
+                if text_of(field(v, "id")) == to_string(id) {
+                    let bad: Json = field(v, "error");
+                    match bad {
+                        Object(f) => { print("        (protocol: " + method + " — " + json_render(bad) + ")"); }
+                        Null => { } Truth(b) => { } Number(n) => { } Text(s) => { } List(l) => { }
+                    }
+                    return field(v, "result");
+                }
+            }
+        }
+    }
+    return Json.Null;
+}
+
+// What an expression evaluates to in the page, as a String. Looking only: nothing here acts.
+function look(mutable cdp: Cdp, expression: String) -> String allocates touches network {
+    let r: Json = call(cdp, "Runtime.evaluate", "\{\"expression\":" + q("Promise.resolve(" + expression + ").then(String)")
+        + ",\"returnByValue\":true,\"awaitPromise\":true\}");
+    return text_of(field(field(r, "result"), "value"));
+}
+
+// Waits up to `ms` for an expression to be "true".
+function until(mutable cdp: Cdp, expression: String, ms: Int) -> Bool allocates touches network, clock {
+    let mutable waited: Int = 0;
+    while waited <= ms {
+        if look(cdp, expression) == "true" { return true; }
+        let s: Bool = os_sleep(100);
+        waited += 100;
     }
     return false;
 }
 
-pure function contains(haystack: String, needle: String) -> Bool {
-    return string_find(haystack, needle) >= 0;
+function pause(ms: Int) -> Int touches clock {
+    let s: Bool = os_sleep(ms);
+    return ms;
 }
 
-let prove: Bool = os_arg_count() > 1 && os_arg(1) == "--prove-it";
-let show: Bool = os_arg_count() > 1 && os_arg(1) == "--show";
+// ---- input: what a person does -----------------------------------------------------------------
 
-let binary: String = find_chrome();
-if len(binary) == 0 {
+function mouse(mutable cdp: Cdp, kind: String, x: Int, y: Int, clicks: Int) -> Int allocates touches network {
+    return mouse_held(cdp, kind, x, y, clicks, false);
+}
+
+// `held`: the left button is down while the pointer moves — a drag, not a hover.
+function mouse_held(mutable cdp: Cdp, kind: String, x: Int, y: Int, clicks: Int, held: Bool) -> Int
+        allocates touches network {
+    let mutable p: String = "\{\"type\":" + q(kind) + ",\"x\":" + to_string(x) + ",\"y\":" + to_string(y);
+    if kind != "mouseMoved" {
+        p = p + ",\"button\":\"left\",\"clickCount\":" + to_string(clicks);
+    } else if held {
+        p = p + ",\"button\":\"left\",\"buttons\":1";
+    } else {
+        p = p + ",\"button\":\"none\"";
+    }
+    let r: Json = call(cdp, "Input.dispatchMouseEvent", p + "\}");
+    return 0;
+}
+
+// The centre of the first element a selector matches, as "x,y", or "" when there is none or it is hidden.
+function centre(mutable cdp: Cdp, selector: String) -> String allocates touches network {
+    return look(cdp, "(() => \{ const e = document.querySelector(" + q(selector) + "); if (!e) return '';"
+        + " e.scrollIntoView(\{block: 'nearest'\}); const b = e.getBoundingClientRect();"
+        + " if (b.width === 0 || b.height === 0) return '';"
+        + " return Math.round(b.left + b.width / 2) + ',' + Math.round(b.top + b.height / 2); \})()");
+}
+
+function xy(at: String, i: Int) -> Int allocates {
+    let parts: [String] = string_split(at, ",");
+    if len(parts) != 2 { return 0 - 1; }
+    return string_to_int(parts[i], 0 - 1);
+}
+
+// A real click: the pointer moves there, presses and releases. False when nothing is there to click.
+function click(mutable cdp: Cdp, selector: String) -> Bool allocates touches network {
+    let at: String = centre(cdp, selector);
+    if len(at) == 0 { return false; }
+    let x: Int = xy(at, 0);
+    let y: Int = xy(at, 1);
+    let a: Int = mouse(cdp, "mouseMoved", x, y, 0);
+    let b: Int = mouse(cdp, "mousePressed", x, y, 1);
+    let c: Int = mouse(cdp, "mouseReleased", x, y, 1);
+    return true;
+}
+
+// A key, down then up. `modifiers` is the protocol's bit set: 2 is Ctrl, 8 is Shift. `commands` are the
+// editing commands the key performs (a synthesized key performs none unless told, as Playwright tells it).
+function key(mutable cdp: Cdp, name: String, code: String, vk: Int, text: String, modifiers: Int,
+        commands: String) -> Int allocates touches network {
+    let mutable p: String = "\"key\":" + q(name) + ",\"code\":" + q(code) + ",\"windowsVirtualKeyCode\":"
+        + to_string(vk) + ",\"modifiers\":" + to_string(modifiers);
+    let mutable down: String = p;
+    if len(text) > 0 { down = down + ",\"text\":" + q(text); }
+    if len(commands) > 0 { down = down + ",\"commands\":[" + commands + "]"; }
+    let a: Json = call(cdp, "Input.dispatchKeyEvent", "\{\"type\":\"keyDown\"," + down + "\}");
+    let b: Json = call(cdp, "Input.dispatchKeyEvent", "\{\"type\":\"keyUp\"," + p + "\}");
+    return 0;
+}
+
+function type_text(mutable cdp: Cdp, text: String) -> Int allocates touches network {
+    let r: Json = call(cdp, "Input.insertText", "\{\"text\":" + q(text) + "\}");
+    return 0;
+}
+
+// Empties the editor the way a person does: click in it, select all, delete.
+function clear_editor(mutable cdp: Cdp) -> Bool allocates touches network {
+    if !click(cdp, ".ed") { return false; }
+    let a: Int = key(cdp, "a", "KeyA", 65, "", 2, "\"selectAll\"");
+    let b: Int = key(cdp, "Delete", "Delete", 46, "", 0, "\"deleteForward\"");
+    return true;
+}
+
+// ---- the run ------------------------------------------------------------------------------------
+
+let prove: Bool = os_arg_count() > 1 && os_arg(1) == "--prove-it";
+let server_binary: String = os_env_or("COMET_BINARY", "./comet");
+
+let chrome: String = find_chrome();
+if len(chrome) == 0 {
     print("  no Chrome found — a claim about a browser cannot be checked without one");
     exit(1);
 }
+if !file_exists(server_binary) {
+    print("  no server at " + server_binary + " — build it first: burxt build service/comet.bx -o comet");
+    exit(1);
+}
 
-let mutable report_path: String = "";
+let mutable scratch: String = "";
 match file_temp_directory("comet-browser") {
-    None => {
-        print_error("cannot make a temporary directory");
-        exit(2);
-    }
-    Some(dir) => { report_path = dir + "/report.json"; }
+    None => { print_error("cannot make a temporary directory"); exit(2); }
+    Some(dir) => { scratch = dir; }
 }
 
-// An ephemeral port, so two runs cannot collide and nothing has to guess.
-let mutable listener: Int = 0 - 1;
-match net_listen_any_port(16) {
-    None => {
-        print_error("cannot listen on any port");
-        exit(2);
-    }
-    Some(fd) => { listener = fd; }
-}
+// A free port for the server: the kernel picks one, and it is let go a moment before comet takes it.
 let mutable port: Int = 0;
-match net_port_of(listener) {
-    None => {
-        print_error("cannot read the port back off the socket");
-        exit(2);
+match net_listen_any_port(4) {
+    None => { print_error("cannot find a free port"); exit(2); }
+    Some(fd) => {
+        match net_port_of(fd) { None => { } Some(p) => { port = p; } }
+        let freed: Bool = net_close(fd);
     }
-    Some(p) => { port = p; }
 }
+let started: Capture = os_capture_status(file_quote(server_binary) + " --port " + to_string(port)
+    + " --workers 3 --data " + file_quote(scratch + "/data") + " --web web >"
+    + file_quote(scratch + "/server.log") + " 2>&1 & echo $!");
+let server_pid: String = string_trim(started.output);
 
-let site: Site = Site { root: "web", report: report_path };
-let handler: dynamic Handler = site;
-
-// Chrome first, into the background, because everything below blocks on accept.
-let url: String = "http://127.0.0.1:" + to_string(port) + "/index.html";
-let launched: Capture = os_capture_status(file_quote(binary)
-    + " --headless --disable-gpu --no-sandbox --disable-dev-shm-usage "
-    + file_quote(url) + " >/dev/null 2>&1 & echo $!");
+let launched: Capture = os_capture_status(file_quote(chrome)
+    + " --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run"
+    + " --window-size=1400,900 --remote-debugging-port=0 --user-data-dir=" + file_quote(scratch + "/profile")
+    + " about:blank >" + file_quote(scratch + "/chrome.log") + " 2>&1 & echo $!");
 let chrome_pid: String = string_trim(launched.output);
 
-let mutable served: Int = 0;
-while !file_exists(report_path) && served < 200 {
-    let ok: Bool = http_serve_one(listener, handler, 4194304);
-    served += 1;
+function stop(server: String, browser: String) -> Int touches commands, files, input {
+    let a: Capture = os_capture_status("kill " + server + " " + browser + " 2>/dev/null");
+    return 0;
 }
-let closed: Bool = net_close(listener);
-let killed: Capture = os_capture_status("kill " + chrome_pid + " 2>/dev/null");
 
-let mutable mounted: Bool = false;
-let mutable html: String = "";
-let mutable modes: [String] = [];
-let mutable why: String = "the page never reported — it did not reach either branch of its own"
-    + " try/catch, and nothing was written to the report";
+// Chrome writes its debugging port to the profile once it listens.
+let mutable devtools: Int = 0;
+let mutable tries: Int = 0;
+while devtools == 0 && tries < 100 {
+    let active: String = scratch + "/profile/DevToolsActivePort";
+    if file_exists(active) {
+        let lines: [String] = string_split(file_read(active), "\n");
+        if len(lines) > 0 { devtools = string_to_int(string_trim(lines[0]), 0); }
+    }
+    let w: Int = pause(100);
+    tries += 1;
+}
+if devtools == 0 {
+    let x: Int = stop(server_pid, chrome_pid);
+    print("  Chrome never opened its debugging port — see " + scratch + "/chrome.log");
+    exit(1);
+}
 
-if file_exists(report_path) {
-    let body: String = file_read(report_path);
-    match json_parse(body) {
-        Ok(value) => {
-            mounted = truth_of(field_of(value, "mounted"));
-            html = text_of(field_of(value, "html"));
-            let n: Int = names_in(field_of(value, "modes"), modes);
-            let stated: String = text_of(field_of(value, "error"));
-            if len(stated) > 0 {
-                why = stated;
+let listing: Capture = os_capture_status("curl -s http://127.0.0.1:" + to_string(devtools) + "/json/list");
+let mutable page_path: String = "";
+match json_parse(listing.output) {
+    Error(e) => { }
+    Ok(v) => {
+        match v {
+            List(items) => {
+                for t in items {
+                    if text_of(field(t, "type")) == "page" && len(page_path) == 0 {
+                        let ws: String = text_of(field(t, "webSocketDebuggerUrl"));
+                        let at: Int = string_find(ws, "/devtools/");
+                        if at >= 0 { page_path = substring(ws, at, len(ws) - at); }
+                    }
+                }
             }
-        }
-        Error(bad) => {
-            why = "unreadable report: " + substring(body, 0, 200);
+            Null => { } Truth(b) => { } Number(n) => { } Text(s) => { } Object(f) => { }
         }
     }
 }
+let mutable cdp: Cdp = Cdp { fd: 0 - 1, buffer: "", next: 1, alive: false };
+match connect_cdp(devtools, page_path) {
+    None => {
+        let x: Int = stop(server_pid, chrome_pid);
+        print("  could not open the DevTools socket at " + page_path);
+        exit(1);
+    }
+    Some(c) => { cdp = c; }
+}
 
-let mutable dom: String = html;
-if mounted {
-    dom = dom + " data-comet-ready=\"yes\"";
-}
-if show {
-    print("--- reported html ---");
-    let mutable cut: Int = 900;
-    if len(dom) < cut { cut = len(dom); }
-    print(substring(dom, 0, cut));
-    print("---");
-}
-if prove {
-    dom = "";
-    let mutable only: [String] = [];
-    let b: Int = push(only, "bmx");
-    modes = only;
-}
+let origin: String = "http://127.0.0.1:" + to_string(port);
+let granted: Json = call(cdp, "Browser.grantPermissions", "\{\"origin\":" + q(origin)
+    + ",\"permissions\":[\"clipboardReadWrite\",\"clipboardSanitizedWrite\"]\}");
+let mutable address: String = origin + "/";
+// The control opens a page that is not the playground: every check below must then fail.
+if prove { address = origin + "/no-such-page"; }
+let went: Json = call(cdp, "Page.navigate", "\{\"url\":" + q(address) + "\}");
 
 let mutable tally: Tally = Tally { ran: 0, broken: 0 };
 
-// ---- the accepting case, first and fatally --------------------------------------------------------
-//
-// A page that fails to mount fails every assertion below for the same reason, and a suite of those
-// reads as many defects rather than one. So this is the gate: nothing under it means anything.
-//
-// **The page's own error, not a search of the DOM for one.** The JavaScript's first version looked for
-// `MOUNT FAILED:` in the markup and printed "(no reason in the DOM)" when the page had reported a full
-// stack trace — a harness withholding the answer it was handed.
-let x1: Int = check(tally, contains(dom, "data-comet-ready=\"yes\""),
-    "the playground mounts in Chrome",
-    "the page did not mount — everything below is the same defect: " + why);
+// ---- 1. it mounts, first and fatally ---------------------------------------------------------------
+let mounted: Bool = until(cdp, "!!document.querySelector('.ed') && !!document.querySelector('.seg-btn.on')", 15000);
+let c1: Int = check(tally, mounted, "the playground mounts in Chrome",
+    "no editor appeared — the page did not mount, and every check below is the same defect");
+// A first visit opens on the samples. Escape closes them — a key, not a click on the backdrop.
+let w1: Bool = until(cdp, "!!document.querySelector('.sheet.samples')", 3000);
+let k1: Int = key(cdp, "Escape", "Escape", 27, "", 0, "");
+let c2: Int = check(tally, w1 && until(cdp, "!document.querySelector('.sheet')", 2000),
+    "a first visit opens on the samples, and Escape closes them",
+    "samples open: " + to_string(w1) + "; a sheet is still open after Escape");
 
-// BMX rendered, by the format's own implementation, with the values pane as its bindings.
-let x2: Int = check(tally, contains(dom, "A-1042") && contains(dom, "data-comet-rendered"),
-    "BMX rendered a page from the document and the values beside it",
-    "the result pane holds no rendered page — the default document did not render");
+// ---- 2. the live check -------------------------------------------------------------------------
+let e1: Bool = clear_editor(cdp);
+let t1: Int = type_text(cdp, "// café\nlet total: Int = \"twelve\";\nprint(to_string(total));\n");
+let live: Bool = until(cdp, "document.querySelectorAll('.prob').length > 0", 8000);
+let problem: String = look(cdp, "document.querySelector('.prob')?.innerText.replace(/\\s+/g, ' ') ?? ''");
+let c3: Int = check(tally, live && contains(problem, "Ln 2"),
+    "typing a type error puts it in Problems, live, from the real compiler",
+    "Problems after typing: `" + problem + "`");
+let c4: Int = check(tally, until(cdp, "!!document.querySelector('.hl .se, .hl .sw')", 2000),
+    "the editor squiggles the error under the code", "no squiggle in the overlay");
 
-// Every adapter that registered is a mode the reader can reach.
-let x3: Int = check(tally,
-    has(modes, "bmx") && has(modes, "sbmx") && has(modes, "burxt"),
-    "three languages registered through the public API (" + string_join(modes, ", ") + ")",
-    "the registry holds " + string_join(modes, ", ") + " — an adapter failed to register, and a missing"
-        + " tab is indistinguishable from a broken one");
+// ---- 3. a problem click places the caret at its line and column ---------------------------------
+let moved_away: Bool = click(cdp, ".right");
+let p1: Bool = click(cdp, ".prob");
+let landed: String = look(cdp, "(() => \{ const e = document.querySelector('.ed');"
+    + " if (document.activeElement !== e) return 'not focused';"
+    + " const before = e.value.slice(0, e.selectionStart).split('\\n');"
+    + " return 'Ln ' + before.length + ', Col ' + ([...before[before.length - 1]].length + 1); \})()");
+let wanted: String = look(cdp, "document.querySelector('.prob .where')?.textContent ?? ''");
+let c5: Int = check(tally, p1 && len(wanted) > 0 && landed == wanted,
+    "clicking a problem puts the caret at its line and column (" + wanted + ")",
+    "the caret is at `" + landed + "`, the problem says `" + wanted + "`");
 
-// ---- and the same page against the real control plane -------------------------------------------
-//
-// **Everything above proves the page mounts and that a language answering IN the browser works.** This
-// proves the other half: a language that cannot possibly run in a browser — Burxt needs a compiler and a
-// C toolchain — reaching a sandbox and coming back with what it printed.
-//
-// It is a second drive rather than an extra assertion on the first because it is a different page: a
-// showcase is a mode and a source, and this one opens in Burxt with a program in the editor.
-//
-// **`--dump-dom` cannot see this and that is why the page reports.** The dump fires on the load event
-// while the run is still in flight; measured while building this, a dump came back with an empty output
-// pane for a run the service had already performed. The page waiting for its own answer and posting it
-// is the only observer that knows when there is something to look at.
-if !prove {
-    let mutable service_report: String = "";
-    match file_temp_directory("comet-service-report") {
-        None => {
-            print_error("cannot make a temporary directory");
-            exit(2);
-        }
-        Some(dir) => { service_report = dir + "/report.json"; }
-    }
+// ---- 4. Tab indents inside the editor, and only there ------------------------------------------
+let e2: Bool = clear_editor(cdp);
+let t2: Int = type_text(cdp, "print(\"tab\");");
+let h1: Int = key(cdp, "Home", "Home", 36, "", 0, "\"moveToBeginningOfLine\"");
+let tab1: Int = key(cdp, "Tab", "Tab", 9, "", 0, "");
+let indented: Bool = until(cdp, "document.querySelector('.ed').value === '    print(\"tab\");'"
+    + " && document.activeElement === document.querySelector('.ed')"
+    + " && document.querySelector('.ed').selectionStart === 4", 2000);
+let c6: Int = check(tally, indented, "Tab in the editor indents at the caret and keeps the focus there",
+    "the editor holds " + look(cdp, "JSON.stringify(document.querySelector('.ed').value)") + ", caret "
+        + look(cdp, "document.querySelector('.ed').selectionStart"));
 
-    let control_port: Int = 8361;
-    let control: Capture = os_capture_status(
-        "./comet-service --serve " + to_string(control_port) + " >/dev/null 2>&1 & echo $!");
-    let control_pid: String = string_trim(control.output);
-    let settling: Capture = os_capture_status("sleep 0.5");
+// ---- 5. Run without a sandbox is explained, by click and by Ctrl+Enter ---------------------------
+let e3: Bool = clear_editor(cdp);
+let t3: Int = type_text(cdp, "print(\"a visitor ran this\");\n");
+let settled: Bool = until(cdp, "document.querySelectorAll('.prob').length === 0"
+    + " && document.querySelector('.status .stat')?.textContent === 'No problems'", 6000);
+let r1: Bool = click(cdp, ".btn.run");
+let ran: Bool = until(cdp, "(() => \{ const c = document.querySelector('.console')?.innerText ?? '';"
+    + " return c.includes('a visitor ran this') || c.includes('sandbox') || c.includes('cannot run'); \})()", 20000);
+let said: String = look(cdp, "document.querySelector('.console')?.innerText.trim().slice(0, 160) ?? ''");
+let c7: Int = check(tally, r1 && ran,
+    "Run either runs the program or says why it cannot (`" + string_replace(said, "\n", " ") + "`)",
+    "after clicking Run the console says: `" + said + "`");
+let cleared: Bool = click(cdp, ".pane-tabs .btn.small");
+let back: Bool = until(cdp, "!!document.querySelector('.console .hero')", 3000);
+let f1: Bool = click(cdp, ".ed");
+let enter: Int = key(cdp, "Enter", "Enter", 13, "\r", 2, "");
+let ran_again: Bool = until(cdp, "!document.querySelector('.console .hero')", 20000);
+let c8: Int = check(tally, back && ran_again
+    && look(cdp, "document.querySelector('.ed').value") == "print(\"a visitor ran this\");\n",
+    "Ctrl+Enter runs, and does not put a newline in the code",
+    "cleared: " + to_string(back) + ", ran again: " + to_string(ran_again) + ", the code is now "
+        + look(cdp, "JSON.stringify(document.querySelector('.ed').value)"));
+let c9: Int = check(tally, until(cdp, "(document.querySelector('.btn.run')?.title ?? '').includes('Ctrl+Enter')", 20000),
+    "the Run tooltip names this keyboard's shortcut", "the title is `"
+        + look(cdp, "document.querySelector('.btn.run')?.title ?? ''") + "`");
 
-    // Provisioning is a separate, deliberate step — a run will not do it, so the check has to.
-    let provisioned: Capture = os_capture_status(
-        "curl -s -X POST http://127.0.0.1:" + to_string(control_port)
-        + "/provision -d '\{\"env\":\"burxt\"\}'");
-    let ready: Bool = string_find(provisioned.output, "reference") >= 0;
+// ---- 6. a pointer that only passes over a button does not press it (the star 0.2.0 defect) --------
+let before_moves: String = look(cdp, "document.querySelector('.btn.agent')?.textContent.trim()");
+let over: String = centre(cdp, ".btn.agent");
+let mut1: Int = mouse(cdp, "mouseMoved", xy(over, 0) - 30, xy(over, 1), 0);
+let mut2: Int = mouse(cdp, "mouseMoved", xy(over, 0), xy(over, 1), 0);
+let mut3: Int = mouse(cdp, "mouseMoved", xy(over, 0) + 3, xy(over, 1) + 2, 0);
+let mut4: Int = mouse(cdp, "mouseMoved", 700, 500, 0);
+let w2: Int = pause(300);
+let c10: Int = check(tally, len(over) > 0 && look(cdp, "!!document.querySelector('.sheet')") == "false"
+    && look(cdp, "document.querySelector('.btn.agent')?.textContent.trim()") == before_moves,
+    "moving the pointer across Connect agent does not press it",
+    "a sheet opened, or the button changed, with no click");
 
-    let mutable page_port: Int = 0;
-    let mutable page_listener: Int = 0 - 1;
-    match net_listen_any_port(16) {
-        None => {
-            print_error("cannot listen for the second page");
-            exit(2);
-        }
-        Some(fd) => { page_listener = fd; }
-    }
-    match net_port_of(page_listener) {
-        None => {
-            print_error("cannot read the second port back");
-            exit(2);
-        }
-        Some(p) => { page_port = p; }
-    }
+// ---- 7. a sample opens -------------------------------------------------------------------------
+let s1: Bool = click(cdp, ".tools .btn.ghost");
+let s2: Bool = until(cdp, "!!document.querySelector('.sheet.samples .ex')", 2000) && click(cdp, ".ex-col:first-child .ex:nth-of-type(2)");
+let c11: Int = check(tally, s1 && s2 && until(cdp, "document.querySelector('.ed').value.includes('pure function area')", 3000),
+    "clicking a sample opens it in the editor", "the editor holds: "
+        + look(cdp, "document.querySelector('.ed').value.slice(0, 80)"));
 
-    let second: Site = Site { root: "web", report: service_report };
-    let second_handler: dynamic Handler = second;
-    let showcase: String = "http://127.0.0.1:" + to_string(page_port) + "/index.html"
-        + "?service=http://127.0.0.1:" + to_string(control_port)
-        + "&mode=burxt&source=print(%22a%20visitor%20ran%20this%20in%20a%20sandbox%22)%3B";
-    let opened: Capture = os_capture_status(file_quote(binary)
-        + " --headless --disable-gpu --no-sandbox --disable-dev-shm-usage "
-        + file_quote(showcase) + " >/dev/null 2>&1 & echo $!");
-    let second_pid: String = string_trim(opened.output);
+// ---- 8. save as sample ---------------------------------------------------------------------------
+let v1: Bool = click(cdp, ".filebar .btn.small:not(.share)");
+let v2: Bool = until(cdp, "document.activeElement === document.querySelector('.name-input')", 2000);
+let v3: Int = key(cdp, "a", "KeyA", 65, "", 2, "\"selectAll\"");
+let v4: Int = type_text(cdp, "Room area");
+let v5: Int = key(cdp, "Enter", "Enter", 13, "\r", 0, "");
+let saved: Bool = until(cdp, "(document.querySelector('.toast')?.textContent ?? '').includes('Room area')", 2000);
+let v6: Bool = click(cdp, ".tools .btn.ghost");
+let listed: Bool = until(cdp, "[...document.querySelectorAll('.mine-open')].some(b => b.textContent === 'Room area')", 2000);
+let k2: Int = key(cdp, "Escape", "Escape", 27, "", 0, "");
+let c12: Int = check(tally, v2 && saved && listed, "Save as sample keeps the code under My samples",
+    "name field focused: " + to_string(v2) + ", toast: " + to_string(saved) + ", listed: " + to_string(listed));
 
-    let mutable answered: Int = 0;
-    while !file_exists(service_report) && answered < 400 {
-        let ok: Bool = http_serve_one(page_listener, second_handler, 4194304);
-        answered += 1;
-    }
-    let shut: Bool = net_close(page_listener);
-    let gone: Capture = os_capture_status("kill " + second_pid + " 2>/dev/null");
-    let stopped: Capture = os_capture_status("kill " + control_pid + " 2>/dev/null");
+// ---- 9. an image uploads, goes in at the caret, and is deleted ------------------------------------
+let png: [Int] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+    0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1,
+    255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+let picture: String = scratch + "/Test Picture.png";
+let wrote: Int = file_write(picture, from_bytes(png));
+let a1: Bool = click(cdp, ".dock-tabs .tab:nth-child(2)");
+let a2: Bool = until(cdp, "!!document.querySelector('.pick')", 2000);
+// The one step that is not a click: a headless browser has no file dialog to click in. This is the
+// protocol's own "the person chose this file", which fires the same `change` a real pick does.
+let doc: Json = call(cdp, "DOM.getDocument", "\{\"depth\":0\}");
+let picker: Json = call(cdp, "DOM.querySelector", "\{\"nodeId\":" + text_of(field(field(doc, "root"), "nodeId"))
+    + ",\"selector\":\".pick\"\}");
+let chose: Json = call(cdp, "DOM.setFileInputFiles", "\{\"nodeId\":" + text_of(field(picker, "nodeId"))
+    + ",\"files\":[" + q(picture) + "]\}");
+let uploaded: Bool = until(cdp, "[...document.querySelectorAll('.asset .an')].some(e => e.textContent === 'test-picture.png')", 5000);
+let ws: String = look(cdp, "JSON.parse(localStorage.getItem('comet.v2') || '\{\}').ws || ''");
+let stored: Capture = os_capture_status("curl -s " + origin + "/api/workspace/" + ws);
+let c13: Int = check(tally, a2 && uploaded && contains(stored.output, "\"test-picture.png\""),
+    "choosing an image uploads it with PUT, under a safe name, and the server holds it",
+    "uploaded on the page: " + to_string(uploaded) + "; the workspace says " + stored.output);
 
-    let mutable pane: String = "";
-    let mutable service_mounted: Bool = false;
-    if file_exists(service_report) {
-        match json_parse(file_read(service_report)) {
-            Ok(value) => {
-                service_mounted = truth_of(field_of(value, "mounted"));
-                pane = text_of(field_of(value, "html"));
-            }
-            Error(bad) => { pane = ""; }
-        }
-    }
+let i1: Bool = clear_editor(cdp);
+let i2: Int = type_text(cdp, "let a: Int = 1;\nlet b: Int = 2;\n");
+// The caret goes after `1;` on line 1 by keyboard, then the image is clicked.
+let i3: Int = key(cdp, "Home", "Home", 36, "", 2, "\"moveToBeginningOfDocument\"");
+let i4: Int = key(cdp, "End", "End", 35, "", 0, "\"moveToEndOfLine\"");
+let i5: Bool = click(cdp, ".asset .thumb");
+let inserted: Bool = until(cdp, "document.querySelector('.ed').value.split('\\n')[0] === 'let a: Int = 1;\"/work/assets/test-picture.png\"'", 3000);
+let c14: Int = check(tally, i5 && inserted && look(cdp, "document.activeElement === document.querySelector('.ed')") == "true",
+    "clicking an image inserts its reference at the caret, and the caret stays in the code",
+    "line 1 is " + look(cdp, "JSON.stringify(document.querySelector('.ed').value.split('\\n')[0])"));
 
-    let x4: Int = check(tally, ready, "the control plane provisions the Burxt environment",
-        "provisioning answered: " + string_trim(provisioned.output));
-    let x5: Int = check(tally, service_mounted && contains(pane, "a visitor ran this in a sandbox"),
-        "a Burxt showcase runs in a sandbox and its output reaches the page",
-        "mounted=" + to_string(service_mounted) + " after " + to_string(answered)
-            + " request(s); the pane held: " + substring(pane, 0, 200));
-}
+let a3: Bool = click(cdp, ".dock-tabs .tab:nth-child(2)");
+let hovered: String = centre(cdp, ".asset:not(.note)");
+let hov: Int = mouse(cdp, "mouseMoved", xy(hovered, 0), xy(hovered, 1), 0);
+let d1: Bool = click(cdp, ".asset:not(.note) .del");
+let deleted: Bool = until(cdp, "![...document.querySelectorAll('.asset .an')].some(e => e.textContent === 'test-picture.png')", 3000);
+let after_delete: Capture = os_capture_status("curl -s " + origin + "/api/workspace/" + ws);
+let c15: Int = check(tally, d1 && deleted && !contains(after_delete.output, "test-picture.png"),
+    "the delete button removes the image with DELETE", "the workspace says " + after_delete.output);
+
+// ---- 10. the splitter drags, and a double-click resets it ----------------------------------------
+let width: String = "Math.round(document.querySelector('.left').getBoundingClientRect().width)";
+let w_start: Int = string_to_int(look(cdp, width), 0);
+let grip: String = centre(cdp, ".splitter");
+let gx: Int = xy(grip, 0);
+let gy: Int = xy(grip, 1);
+let g1: Int = mouse(cdp, "mouseMoved", gx, gy, 0);
+let g2: Int = mouse(cdp, "mousePressed", gx, gy, 1);
+let g3: Int = mouse_held(cdp, "mouseMoved", gx - 60, gy, 0, true);
+let g4: Int = pause(50);
+let g5: Int = mouse_held(cdp, "mouseMoved", 520, gy + 40, 0, true);
+let g6: Int = pause(50);
+let g7: Int = mouse(cdp, "mouseReleased", 520, gy + 40, 1);
+let w_dragged: Int = string_to_int(look(cdp, width), 0);
+let kept: String = look(cdp, "JSON.parse(localStorage.getItem('comet.v2')).split");
+let c16: Int = check(tally, w_dragged == 502 && kept == "502",
+    "dragging the splitter to x=520 sets the editor to 502 px and keeps it",
+    "editor width " + to_string(w_start) + " → " + to_string(w_dragged) + ", stored " + kept);
+let grip2: String = centre(cdp, ".splitter");
+let d2: Int = mouse(cdp, "mouseMoved", xy(grip2, 0), xy(grip2, 1), 0);
+let d3: Int = mouse(cdp, "mousePressed", xy(grip2, 0), xy(grip2, 1), 1);
+let d4: Int = mouse(cdp, "mouseReleased", xy(grip2, 0), xy(grip2, 1), 1);
+let d5: Int = mouse(cdp, "mousePressed", xy(grip2, 0), xy(grip2, 1), 2);
+let d6: Int = mouse(cdp, "mouseReleased", xy(grip2, 0), xy(grip2, 1), 2);
+let reset: Bool = until(cdp, width + " === " + to_string(w_start), 2000);
+let c17: Int = check(tally, reset && look(cdp, "JSON.parse(localStorage.getItem('comet.v2')).split") == "0",
+    "double-clicking the splitter resets the width", "width is " + look(cdp, width) + ", started at "
+        + to_string(w_start));
+
+// ---- 11. the agent sheet: this page's own origin, a Copy that copies ------------------------------
+let g8: Bool = click(cdp, ".btn.agent");
+let sheet: Bool = until(cdp, "!!document.querySelector('.agent-sheet .copybox')", 3000);
+let command: String = look(cdp, "document.querySelector('.agent-sheet .copybox')?.textContent ?? ''");
+let c18: Int = check(tally, sheet && command == "claude mcp add --transport http comet " + origin + "/mcp/" + ws,
+    "the Connect agent command names the address this page was served from", "it says `" + command + "`");
+let y1: Bool = click(cdp, ".copywrap .copy");
+let copied: Bool = until(cdp, "document.querySelector('.copywrap .copy')?.textContent === 'Copied'", 2000);
+let pasted: String = look(cdp, "navigator.clipboard.readText()");
+let c19: Int = check(tally, copied && pasted == command, "Copy puts the command on the clipboard and says Copied",
+    "label Copied: " + to_string(copied) + "; the clipboard holds `" + pasted + "`");
+let k3: Int = key(cdp, "Escape", "Escape", 27, "", 0, "");
+
+// ---- 12. an agent's `show` reaches the open page ---------------------------------------------------
+let shown: String = "print(\"an agent wrote this\");\n";
+let mcp: Capture = os_capture_status("curl -s -X POST -H 'content-type: application/json' " + origin + "/mcp/" + ws
+    + " --data " + file_quote("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":\{\"name\":\"show\","
+    + "\"arguments\":\{\"language\":\"burxt\",\"source\":" + q(shown) + "\}\}\}"));
+let arrived: Bool = until(cdp, "document.querySelector('.ed').value === " + q(shown), 8000);
+let c20: Int = check(tally, arrived && contains(look(cdp, "document.querySelector('.agent-chip')?.textContent ?? ''"), "agent"),
+    "an agent's `show` over MCP appears in the open editor, marked as the agent's",
+    "MCP answered " + substring(mcp.output, 0, 160) + "; the editor holds "
+        + look(cdp, "JSON.stringify(document.querySelector('.ed').value)"));
+
+// ---- 13. a source that begins with blank lines keeps them through a paint and a keystroke ---------
+let b1: Bool = clear_editor(cdp);
+let b2: Int = key(cdp, "Enter", "Enter", 13, "\r", 0, "\"insertNewline\"");
+let b3: Int = key(cdp, "Enter", "Enter", 13, "\r", 0, "\"insertNewline\"");
+let b4: Int = type_text(cdp, "print(1);");
+let w3: Int = pause(600);
+let b5: Int = type_text(cdp, "x");
+let kept_blank: Bool = until(cdp, "document.querySelector('.ed').value === '\\n\\nprint(1);x'", 2000);
+let c21: Int = check(tally, kept_blank, "code that begins with two blank lines keeps both",
+    "the editor holds " + look(cdp, "JSON.stringify(document.querySelector('.ed').value)"));
+
+let x: Int = stop(server_pid, chrome_pid);
+let tidy: Capture = os_capture_status("rm -rf " + file_quote(scratch));
 
 print("");
 if prove {
-    if tally.broken > 0 {
-        print("the control failed as it must — a page that does not mount, and an output pane with no"
-            + " component in it, are both caught");
+    if tally.broken == tally.ran {
+        print("the control failed as it must: every check fails on a page that is not the playground");
         exit(0);
     }
-    print("THE CONTROL DID NOT FAIL, so this check cannot see the defects it exists for");
+    print("THE CONTROL DID NOT FAIL EVERYWHERE: " + to_string(tally.ran - tally.broken)
+        + " check(s) passed on a page that is not the playground, so they cannot see what they claim to");
     exit(1);
 }
 if tally.broken > 0 {
     print(to_string(tally.broken) + " of " + to_string(tally.ran) + " things wrong in the browser");
     exit(1);
 }
-if tally.ran != 5 {
-    print("only " + to_string(tally.ran) + " of 5 checks ran");
+if tally.ran != 21 {
+    print("only " + to_string(tally.ran) + " of 21 checks ran");
     exit(1);
 }
-print("the playground mounts and star answers, in a real browser, over "
-    + to_string(served) + " request(s)");
+print("21 checks in a real Chrome, by real clicks and keys: the playground works");

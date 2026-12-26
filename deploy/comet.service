@@ -1,0 +1,72 @@
+# not-burxt: platform — a systemd unit is the init system's own configuration format, read by systemd; there is no program here to write in Burxt
+#
+# comet, the Burxt playground, serving HTTPS itself on 443 and ACME challenges + a redirect on 80.
+# deploy/README.md installs it:
+#
+#     sudo cp deploy/comet.service /etc/systemd/system/comet.service
+#     sudo systemctl daemon-reload && sudo systemctl enable --now comet
+#
+# Paths assumed: the repository at /opt/comet (comet reads environments/, web/ and .burxt/ relative
+# to its working directory), data in /var/lib/comet, the certificate copied by certbot's deploy hook
+# into /var/lib/comet/tls/. Change --domain to your own name.
+
+[Unit]
+Description=comet, the Burxt playground (HTTPS on 443; ACME and redirect on 80)
+Documentation=file:///opt/comet/deploy/README.md
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+User=comet
+Group=comet
+# The sandbox is `docker run`, which talks to /var/run/docker.sock (root:docker, mode 0660). Being in
+# the docker group is root-equivalent; deploy/README.md says why that is accepted here.
+SupplementaryGroups=docker
+WorkingDirectory=/opt/comet
+ExecStart=/opt/comet/comet \
+    --tls-cert /var/lib/comet/tls/fullchain.pem \
+    --tls-key /var/lib/comet/tls/privkey.pem \
+    --domain play.burxt-lang.org \
+    --data /var/lib/comet \
+    --workers 16 --sandboxes 4
+Restart=always
+RestartSec=2
+
+# Ports 80 and 443 without root: the one capability, given to the process and nothing beyond it.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+# /var/lib/comet and /var/lib/comet/tmp, created and owned by the comet user, and the only places
+# the service may write. ProtectSystem=strict makes everything else read-only.
+StateDirectory=comet comet/tmp
+StateDirectoryMode=0750
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# **PrivateTmp gives comet a /tmp that the Docker daemon cannot see.** A run's files are written to a
+# scratch directory and bind-mounted into the container with `docker run -v <dir>:/work`; the daemon
+# resolves <dir> in the HOST's mount namespace, so a directory under the private /tmp mounts as an
+# empty one the daemon creates, and every run fails to find its program. TMPDIR moves every scratch
+# directory comet makes (`file_temp_directory` honours it) to a path both sides see.
+Environment=TMPDIR=/var/lib/comet/tmp
+
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Sixteen workers, a forked process per run, and a compiler per check.
+LimitNOFILE=65536
+TasksMax=4096
+
+[Install]
+WantedBy=multi-user.target
