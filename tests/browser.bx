@@ -738,6 +738,11 @@ if docker_up {
     let sa6: Bool = click(cdp, "#pv-tab");
     let built: Bool = until(cdp, "!!document.querySelector('iframe.frame')?.getAttribute('src')", 120000);
     let src: String = look(cdp, "document.querySelector('iframe.frame')?.getAttribute('src') ?? ''");
+    // What the page says when no preview came: the pane, and the log behind it.
+    let page_said: String = look(cdp, "(document.querySelector('.preview')?.innerText ?? '(no preview pane)').replace(/\\s+/g, ' ')");
+    let log_tab: String = look(cdp, "(() => \{ const t = [...document.querySelectorAll('button.tab')].find(b => b.textContent.trim() === 'Log'); if (t) t.id = 'log-tab'; return !!t; \})()");
+    let log_open: Bool = !built && click(cdp, "#log-tab");
+    let log_said: String = look(cdp, "(document.querySelector('.console')?.innerText ?? '').replace(/\\s+/g, ' ')");
     // The frame is sandboxed to an opaque origin, which this page cannot look inside. So the tab goes
     // to the preview itself, as a visitor opening it in a tab would, and clicks its buttons there.
     // Last of all, because it leaves the playground.
@@ -760,7 +765,8 @@ if docker_up {
     }
     let c25: Int = check(tally, sa1 && built && fresh && voted == "Yes leads 2 to 1",
         "a star component nobody wrote as a sample builds, shows in the Preview, and answers clicks",
-        "built: " + to_string(built) + " (" + src + "), fresh: " + to_string(fresh) + ", after Yes, Yes, No: `" + voted + "`");
+        "built: " + to_string(built) + " (" + src + "), preview pane: `" + clip(page_said) + "`, log: `"
+        + clip(log_said) + "`, fresh: " + to_string(fresh) + ", after Yes, Yes, No: `" + voted + "`");
 } else {
     let c25: Int = skip(tally, "a star component nobody wrote as a sample builds and answers clicks",
         "Docker does not answer here, so no preview can be built");
