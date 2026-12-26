@@ -293,7 +293,7 @@ Burxt itself, repeat step 3 and then rebuild comet.
 | run time | 10 s Burxt, 60 s star build | `timeout_ms` in `environments/*.json` |
 | sandbox memory, processes | 2 GiB per vCPU, 128 | `vcpus` in `environments/*.json`; `service/sandbox.bx` |
 | a run's output handed back | 1 MiB per stream, then a note saying it was cut | `OUTPUT_MAX_BYTES`, `service/sandbox.bx` |
-| a run's output Docker keeps on disk | 8 MB per run | `RUN_LOG_MAX`, `service/sandbox.bx` |
+| a run's output Docker keeps on disk | 16 MB per run (two 8 MB files) | `RUN_LOG_MAX` × `RUN_LOG_FILES`, `service/sandbox.bx` |
 | any single file a run writes | 64 MB | `RUN_FILE_MAX_BYTES`, `service/sandbox.bx` |
 | everything comet stores | the size of its own filesystem (10 GB in step 4) | `fallocate` in step 4 |
 | request head arriving / TLS handshake | 5 s each | `read_request`, `HANDSHAKE_SECONDS`, `service/comet.bx` |

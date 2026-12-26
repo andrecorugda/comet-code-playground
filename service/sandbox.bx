@@ -557,8 +557,16 @@ function provision(d: Declaration, scratch: String) -> Provisioned
 // all of it in memory. Docker's own log had no size limit either, so the same loop also filled the
 // disk. Docker now keeps at most `RUN_LOG_MAX` per container, and `read_capped` reads at most
 // `OUTPUT_MAX_BYTES` of each stream, so no run's output costs more than a few megabytes.
+//
+// **Two log files, not one.** With `max-file=1` Docker rotates by DISCARDING the file, so after a flood
+// the log held only what was printed since the last rotation: anywhere from nothing to 8 MB, landing
+// at random. Below 1 MB comet showed that fragment with no note that anything was cut — a silent
+// truncation, caught by CI about one run in eight (336,640 bytes came back on 2026-12-26). With two
+// files Docker always keeps at least `RUN_LOG_MAX` once a run passes it, which is always more than
+// `OUTPUT_MAX_BYTES`, so a cut output always says so. The disk bound per run is twice `RUN_LOG_MAX`.
 const OUTPUT_MAX_BYTES: Int = 1048576;
 const RUN_LOG_MAX: String = "8m";
+const RUN_LOG_FILES: Int = 2;
 // The largest single file a run may write. `/work` is a directory on the HOST, and Docker cannot cap
 // a bind mount's size, so without this one `file_write` of a few gigabytes inside the ten-second
 // deadline fills the server's disk. A compiled program or a wasm page is a few MB; 64 MB is far above
@@ -627,7 +635,8 @@ function run_docker(d: Declaration, reference: String, work: String, scratch: St
         + " --tmpfs /tmp:rw,exec,size=64m"
         + " --memory " + to_string(memory) + "m --cpus " + to_string(d.vcpus)
         + " --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges" + user
-        + " --log-driver json-file --log-opt max-size=" + RUN_LOG_MAX + " --log-opt max-file=1"
+        + " --log-driver json-file --log-opt max-size=" + RUN_LOG_MAX + " --log-opt max-file="
+        + to_string(RUN_LOG_FILES)
         + " --ulimit fsize=" + to_string(RUN_FILE_MAX_BYTES) + ":" + to_string(RUN_FILE_MAX_BYTES)
         + " -v " + quoted(work) + ":/work" + mount + " -w /work "
         + quoted(reference) + " " + joined(d.argv) + " >/dev/null 2>&1; "
