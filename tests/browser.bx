@@ -329,6 +329,16 @@ if !file_exists(server_binary) {
     print("  no server at " + server_binary + " — build it first: burxt build service/comet.bx -o comet");
     exit(1);
 }
+// **A server older than its sources is refused**, not tested. This suite once failed the review check
+// for an hour against a `./comet` built that morning, before the review existed; a stale binary can
+// just as easily pass a check the current code fails. (`tests/server.bx` builds its own.)
+let newer: Capture = os_capture_status("find service -name '*.bx' -newer " + file_quote(server_binary)
+    + " 2>/dev/null | head -1");
+if len(string_trim(newer.output)) > 0 {
+    print("  " + server_binary + " is older than " + string_trim(newer.output)
+        + " — rebuild it: burxt build service/comet.bx -o comet -lssl -lcrypto");
+    exit(1);
+}
 
 let mutable scratch: String = "";
 match file_temp_directory("comet-browser") {

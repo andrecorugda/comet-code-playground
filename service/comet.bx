@@ -89,10 +89,31 @@ const REQUESTS_PER_WORKER: Int = 1000;
 // the arena, not to the kernel. Sixteen workers that had each served a 2 MiB image would hold gigabytes
 // for nothing. Exiting after such a request costs one fork, and the replacement starts at 1.6 MB.
 const HEAVY_BYTES: Int = 262144;
+// **A worker that grew past this much memory serving a request exits after answering it**, and the
+// master forks a fresh one. The red team (2026-12-26) found requests of a few KB that made a worker
+// hold 891 MB long after answering: the allocator keeps what a request grew to, and only a body over
+// `HEAVY_BYTES` used to end a worker early. Measured on Linux from `/proc/self/status`; where that file
+// does not exist, the rule simply does not fire.
+const WORKER_RSS_MAX_KB: Int = 262144;
+// How long a whole request may take to arrive, head and body together. The per-read timeout alone let
+// one connection that sends a byte every 3 s hold a worker for days, and 16 such connections made the
+// site stop answering (the red team's slow-loris, 2026-12-26).
+const REQUEST_SECONDS: Int = 15;
+// **How many workers one address may hold at once.** The deadline above bounds one slow connection,
+// but an attacker simply opens another; 16 dripping sockets kept the site from answering at all (red
+// team, 2026-12-26). With this, one address can hold four workers and no more, and a fifth connection
+// is closed at accept. A browser opens a few connections per site; a reverse proxy on this machine
+// (127.0.0.1) is exempt, because every visitor would share its address.
+const CONNECTIONS_PER_ADDRESS: Int = 4;
+// How deeply a request body's JSON may nest. `json_parse` recurses, and 100 KB of `[` overflowed a
+// worker's stack before any rate limit was consulted. No request comet understands nests past 10.
+const JSON_DEPTH_MAX: Int = 64;
 
 const CHECKS_PER_MINUTE: Int = 120;
 const RUNS_PER_MINUTE: Int = 20;
 const UPLOADS_PER_HOUR: Int = 30;
+// A browser makes one workspace and keeps it; this leaves room for a classroom behind one address.
+const WORKSPACES_PER_HOUR: Int = 60;
 
 // Workers on the HTTP door when TLS is on. It answers a redirect or a small file and never a heavy
 // request, so two keep it answering while one is being replaced.
@@ -238,7 +259,8 @@ function empty_request() -> HttpRequest {
 // is refused from its header**, before any of it is read: answering 413 after reading 100 MB is a
 // limit on memory, not on the client. Chunks are gathered in a list and joined once, because
 // `body = body + chunk` copies the whole body per read — 48 copies of a 3 MiB upload.
-function read_request(c: Conn) -> Incoming touches network, input {
+function read_request(c: Conn) -> Incoming touches network, input, clock {
+    let started: Int = micros_now();
     let mutable head: String = "";
     let mutable done: Bool = false;
     while !done {
@@ -256,6 +278,10 @@ function read_request(c: Conn) -> Incoming touches network, input {
                     return Incoming { status: 0, why: "", request: empty_request() };
                 }
                 head = head + chunk;
+                if late(started) {
+                    return Incoming { status: 408, why: "the request took over "
+                        + to_string(REQUEST_SECONDS) + "s to arrive", request: empty_request() };
+                }
                 if string_contains(head, "\r\n\r\n") || string_contains(head, "\n\n") {
                     done = true;
                 } else {
@@ -302,6 +328,10 @@ function read_request(c: Conn) -> Incoming touches network, input {
                         }
                         let added: Int = push(chunks, chunk);
                         have += len(chunk);
+                        if late(started) {
+                            return Incoming { status: 408, why: "the request took over "
+                                + to_string(REQUEST_SECONDS) + "s to arrive", request: request };
+                        }
                     }
                 }
             }
@@ -310,6 +340,75 @@ function read_request(c: Conn) -> Incoming touches network, input {
                 method: request.method, target: request.target, path: request.path,
                 query: request.query, version: request.version, headers: request.headers,
                 body: body } };
+        }
+    }
+}
+
+// Whether a request that began at `started` has used up `REQUEST_SECONDS`. A clock that cannot be read
+// says no, so a broken clock costs the deadline rather than every request.
+function late(started: Int) -> Bool touches clock {
+    let now: Int = micros_now();
+    if started < 0 || now < 0 {
+        return false;
+    }
+    return now - started > REQUEST_SECONDS * 1000000;
+}
+
+// The deepest nesting of `[` and `{` in a JSON text, outside its strings. One pass, no allocation.
+pure function json_depth(text: String) -> Int {
+    let mutable depth: Int = 0;
+    let mutable deepest: Int = 0;
+    let mutable inside: Bool = false;
+    let mutable i: Int = 0;
+    while i < len(text) {
+        let b: Int = byte_at(text, i);
+        if inside {
+            if b == 92 {
+                i += 1;
+            } else {
+                if b == 34 {
+                    inside = false;
+                }
+            }
+        } else {
+            if b == 34 {
+                inside = true;
+            } else {
+                if b == 91 || b == 123 {
+                    depth += 1;
+                    if depth > deepest {
+                        deepest = depth;
+                    }
+                } else {
+                    if b == 93 || b == 125 {
+                        depth -= 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return deepest;
+}
+
+// This worker's resident memory in KiB, from `/proc/self/status`, or -1 where that cannot be read.
+function resident_kb() -> Int touches files {
+    match file_read_maybe("/proc/self/status") {
+        None => { return 0 - 1; }
+        Some(text) => {
+            let lines: [String] = string_split(text, "\n");
+            let mutable i: Int = 0;
+            while i < len(lines) {
+                if string_starts_with(lines[i], "VmRSS:") {
+                    let rest: String = string_trim(substring(lines[i], 6, len(lines[i]) - 6));
+                    let parts: [String] = string_split(rest, " ");
+                    if len(parts) > 0 {
+                        return string_to_int(parts[0], 0 - 1);
+                    }
+                }
+                i += 1;
+            }
+            return 0 - 1;
         }
     }
 }
@@ -397,7 +496,10 @@ function serve_static(ctx: Context, request: HttpRequest) -> HttpResponse touche
     }
     match file_response(ctx.web + "/" + path, content_type(path)) {
         None => { return refusal(404, "nothing at /" + path); }
-        Some(found) => { return http_with_header(found, "Cache-Control", "no-cache"); }
+        Some(found) => {
+            let r: HttpResponse = http_with_header(found, "Cache-Control", "no-cache");
+            return http_with_header(r, "X-Content-Type-Options", "nosniff");
+        }
     }
 }
 
@@ -658,6 +760,9 @@ function api_asset(ctx: Context, request: HttpRequest, id: String, name: String)
         return refusal(409, "this workspace already holds 20 images, which is the most it can — delete"
             + " one first");
     }
+    if request.method == "PUT" && disk_low(ctx.store) {
+        return refusal(503, "comet's disk is nearly full, so uploads are paused");
+    }
     let wait: Int = limit_hit(ctx.store, "upload", client_address(ctx, request), UPLOADS_PER_HOUR, 3600);
     if wait > 0 {
         return too_many("uploads", "30 an hour", wait);
@@ -747,6 +852,10 @@ function route(ctx: Context, request: HttpRequest) -> HttpResponse
         touches commands, files, input, clock, network {
     let path: String = request.path;
     let method: String = request.method;
+    if len(request.body) > 0 && json_depth(request.body) > JSON_DEPTH_MAX {
+        return refusal(400, "the body nests deeper than " + to_string(JSON_DEPTH_MAX)
+            + " levels, which no request to comet needs");
+    }
     // MCP first: it answers its own preflight, which allows the headers an MCP client sends.
     if string_starts_with(path, "/mcp/") {
         return mcp_endpoint(ctx, request, substring(path, 5, len(path) - 5));
@@ -794,6 +903,15 @@ function route(ctx: Context, request: HttpRequest) -> HttpResponse
     if path == "/api/workspace" {
         if method != "POST" {
             return refusal(405, "a workspace is made with POST");
+        }
+        if disk_low(ctx.store) {
+            return refusal(503, "comet's disk is nearly full, so new workspaces are paused; checks and"
+                + " runs still work without one");
+        }
+        let wait: Int = limit_hit(ctx.store, "workspace", client_address(ctx, request),
+            WORKSPACES_PER_HOUR, 3600);
+        if wait > 0 {
+            return too_many("workspaces", "60 an hour", wait);
         }
         let id: String = workspace_create(ctx.store);
         if len(id) == 0 {
@@ -846,6 +964,9 @@ function answer(plan: Plan, listener: Int, c: Conn, peer: String) -> Int
     if moved > HEAVY_BYTES {
         return 2;
     }
+    if resident_kb() > WORKER_RSS_MAX_KB {
+        return 2;
+    }
     return 1;
 }
 
@@ -856,8 +977,24 @@ function serve_once(plan: Plan, server: Int) -> Int touches commands, files, inp
     if got.fd < 0 {
         return 0;
     }
+    let hold: Int = hold_connection(plan, got.peer);
+    if hold == 0 - 1 {
+        let shut: Bool = net_close(got.fd);
+        return 1;
+    }
     let none: Option<TlsLink> = Option.None;
-    return answer(plan, server, Conn { fd: got.fd, link: none }, got.peer);
+    let served: Int = answer(plan, server, Conn { fd: got.fd, link: none }, got.peer);
+    let released: Bool = unlock(hold);
+    return served;
+}
+
+// A connection slot for this peer (see `CONNECTIONS_PER_ADDRESS`): its lock, -1 when the address
+// already holds every slot, or -2 for the local proxy, which is not limited.
+function hold_connection(plan: Plan, peer: String) -> Int touches files, network {
+    if peer == "127.0.0.1" {
+        return 0 - 2;
+    }
+    return connection_hold(plan.store, peer, CONNECTIONS_PER_ADDRESS);
 }
 
 // The same over TLS. **A failed handshake is a connection served, not an error**: a scanner speaking
@@ -868,11 +1005,22 @@ function serve_once_tls(plan: Plan, tls: TlsServer, server: Int) -> Int
     if got.fd < 0 {
         return 0;
     }
+    // Before the handshake, which is itself a place to stall.
+    let hold: Int = hold_connection(plan, got.peer);
+    if hold == 0 - 1 {
+        let shut: Bool = net_close(got.fd);
+        return 1;
+    }
     match tls_accept(tls, got.fd) {
-        None => { return 1; }
+        None => {
+            let released: Bool = unlock(hold);
+            return 1;
+        }
         Some(link) => {
             let found: Option<TlsLink> = Option.Some(link);
-            return answer(plan, server, Conn { fd: got.fd, link: found }, got.peer);
+            let served: Int = answer(plan, server, Conn { fd: got.fd, link: found }, got.peer);
+            let released: Bool = unlock(hold);
+            return served;
         }
     }
 }
@@ -1086,6 +1234,9 @@ function door_worker(plan: Plan, server: Int, master: Int) -> Int touches comman
 function janitor(store: Store, master: Int) -> Int touches commands, files, input, clock {
     let mutable since: Int = 600;
     while getppid() == master {
+        if remainder(since, 60) == 0 {
+            let low: Bool = disk_watch(store);
+        }
         if since >= 600 {
             let removed: Int = cleanup(store);
             since = 0;
@@ -1206,6 +1357,11 @@ function option_flag(name: String) -> Bool touches input {
     return false;
 }
 
+// `comet --bmx <op> <dir>`: the child `bmx_isolated` starts. Before anything else, so a child never
+// opens a port or reads the options a server takes.
+if argument_count() == 4 && argument(1) == "--bmx" {
+    exit(bmx_child(argument(2), argument(3)));
+}
 if !options_known() {
     exit(2);
 }

@@ -40,6 +40,8 @@ const MCP_LATEST: String = "2025-06-18";
 const MCP_SLOT_WAIT_MS: Int = 30000;
 // A server-defined JSON-RPC code (the -32000..-32099 range is reserved for exactly this).
 const MCP_NO_WORKSPACE: Int = 0 - 32001;
+// How many JSON-RPC messages one batch may hold. No agent client sends more than a handful at once.
+const MCP_BATCH_MAX: Int = 16;
 
 pure function mcp_instructions() -> String allocates {
     return "comet is a public playground for the Burxt family of languages: Burxt"
@@ -662,6 +664,12 @@ function mcp_endpoint(ctx: Context, request: HttpRequest, rest: String) -> HttpR
                 List(items) => {
                     if len(items) == 0 {
                         return mcp_answer(400, mcp_error("null", 0 - 32600, "an empty batch"));
+                    }
+                    // A batch is answered in one worker, so its size multiplies that worker's memory:
+                    // 800 `guide` calls in 94 KB took one to 862 MB (red team, 2026-12-26).
+                    if len(items) > MCP_BATCH_MAX {
+                        return mcp_answer(400, mcp_error("null", 0 - 32600, "a batch holds at most "
+                            + to_string(MCP_BATCH_MAX) + " messages; send the rest in another request"));
                     }
                     let mutable answers: [String] = [];
                     let mutable i: Int = 0;

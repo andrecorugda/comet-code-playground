@@ -285,6 +285,14 @@ Burxt itself, repeat step 3 and then rebuild comet.
 | checks per client address | 120 a minute | `CHECKS_PER_MINUTE`, `service/comet.bx` |
 | runs per client address | 20 a minute | `RUNS_PER_MINUTE`, `service/comet.bx` |
 | image uploads per client address | 30 an hour | `UPLOADS_PER_HOUR`, `service/comet.bx` |
+| workspaces made per client address | 60 an hour | `WORKSPACES_PER_HOUR`, `service/comet.bx` |
+| checks running at once (a fourth waits up to 10 s) | 3 | `CHECKS_AT_ONCE`, `service/lang.bx` |
+| memory per check's compiler | 2 GiB | `CHECK_MEMORY_KB`, `service/lang.bx` |
+| a BMX document's processing, in its own process | 512 MB, 5 s | `BMX_MEMORY_KB`, `BMX_SECONDS`, `service/lang.bx` |
+| a worker's memory before it is replaced | 256 MB, checked after each request | `WORKER_RSS_MAX_KB`, `service/comet.bx` |
+| comet's processes together | 60% of the machine's memory | `MemoryMax` in the unit |
+| JSON nesting in a request body | 64 levels | `JSON_DEPTH_MAX`, `service/comet.bx` |
+| messages in one MCP batch | 16 | `MCP_BATCH_MAX`, `service/mcp.bx` |
 | sandboxes at once (a fifth run gets 503) | 4 | `--sandboxes` in the unit |
 | workers (connections served at once) | 16 HTTPS, 2 on port 80 | `--workers` in the unit; `DOOR_WORKERS` |
 | request body | 4 MiB, refused from its header | `BODY_MAX_BYTES`, `service/comet.bx` |
@@ -295,9 +303,10 @@ Burxt itself, repeat step 3 and then rebuild comet.
 | a run's output handed back | 1 MiB per stream, then a note saying it was cut | `OUTPUT_MAX_BYTES`, `service/sandbox.bx` |
 | a run's output Docker keeps on disk | 16 MB per run (two 8 MB files) | `RUN_LOG_MAX` × `RUN_LOG_FILES`, `service/sandbox.bx` |
 | any single file a run writes | 64 MB | `RUN_FILE_MAX_BYTES`, `service/sandbox.bx` |
-| everything comet stores | the size of its own filesystem (10 GB in step 4) | `fallocate` in step 4 |
-| request head arriving / TLS handshake | 5 s each | `read_request`, `HANDSHAKE_SECONDS`, `service/comet.bx` |
-| runs and unused workspaces kept | 24 hours | `cleanup`, `service/store.bx` |
+| everything comet stores | the size of its own filesystem (10 GB in step 4); below 2 GB free, new workspaces, events and uploads pause | `fallocate` in step 4; `DISK_FREE_MIN_KB`, `service/store.bx` |
+| one event, events kept, one page of events | 160 KB (larger keeps no source), 200 per workspace, 1 MB | `EVENT_MAX_BYTES`, `EVENTS_KEPT`, `EVENTS_PAGE_MAX_BYTES`, `service/store.bx` |
+| request head arriving / TLS handshake | 5 s per read; 15 s for a whole request | `read_request`, `REQUEST_SECONDS`, `HANDSHAKE_SECONDS`, `service/comet.bx` |
+| runs and unused workspaces kept | 24 hours; 7 days for a workspace holding images | `cleanup`, `WORKSPACE_WITH_ASSETS_MINUTES`, `service/store.bx` |
 
 With TLS on, the client address is the TCP peer. `x-forwarded-for` is believed only from
 127.0.0.1, and with no proxy nothing legitimate sends it from there. After changing a constant,

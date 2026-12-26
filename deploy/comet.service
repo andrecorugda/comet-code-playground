@@ -33,6 +33,13 @@ ExecStart=/opt/comet/comet \
 Restart=always
 RestartSec=2
 
+# A ceiling for comet and every compiler it starts (the sandbox containers are Docker's, not counted
+# here). Each worker already exits when it grows past 256 MB, each check is capped and counted, and a
+# BMX document is processed in a capped child; this is the backstop, so that if something still
+# grows, the kernel stops comet's own processes and systemd restarts them rather than the machine
+# choosing what to kill. Percent of physical memory, so it suits any machine size.
+MemoryMax=60%
+
 # Ports 80 and 443 without root: the one capability, given to the process and nothing beyond it.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

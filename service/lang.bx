@@ -25,6 +25,18 @@ const CHECK_SECONDS: Int = 5;
 // Kilobytes, for `ulimit -v`. Measured: `burxt check` panics starting its compiler thread below 1 GiB
 // of address space, so 2 GiB is a ceiling with room rather than a guess.
 const CHECK_MEMORY_KB: Int = 2097152;
+// **A BMX document is parsed and rendered in a child process, not in the worker**, under these. BMX
+// runs in-process as a library, and the red team (2026-12-26) found that one 64 KiB line with no
+// newline made it grow quadratically: 24 KiB took a worker to 860 MB, 64 KiB passed 3 GB and the
+// kernel killed every comet process. A cap on line length would have bounded only the shape that was
+// found. A child under `ulimit -v` bounds every shape, including the ones nobody has found yet, and
+// what it costs is one fork per BMX check, which is what a Burxt check already pays.
+const BMX_MEMORY_KB: Int = 524288;
+const BMX_SECONDS: Int = 5;
+// How many checks may run on the host at once, and how long one waits for its turn. A check is a
+// compiler and, when it is clean, a review: at most `CHECK_MEMORY_KB` each.
+const CHECKS_AT_ONCE: Int = 3;
+const CHECK_WAIT_MS: Int = 10000;
 
 // ---- diagnostics --------------------------------------------------------------------------------
 
@@ -432,6 +444,138 @@ function slots_blocks(blocks: [Block], mutable into: [BmxSlot]) -> Int {
 // one. A document that parses is then rendered with a stand-in for every slot so the renderer's own
 // refusals (a `javascript:` link, a block this renderer declares none of) are reported too; with
 // values supplied, every slot that has none is BMX-R002 at its own position.
+// What a BMX child said: its output when it finished, or why it did not.
+class Isolated { ok: Bool, out: String, why: String }
+
+// Runs `op` ("check", "render" or "slots", see `bmx_child`) on this document in a child of THIS binary,
+// under `BMX_MEMORY_KB` and `BMX_SECONDS`. `/proc/$PPID/exe` is the worker's own executable: the shell
+// `os_capture_status` starts is the worker's child, so the child runs the same comet that is serving,
+// even if the file on disk has since been replaced.
+function bmx_isolated(op: String, source: String, bindings: String, has_bindings: Bool) -> Isolated
+        touches commands, files, input, clock {
+    match file_temp_directory("comet-bmx") {
+        None => {
+            return Isolated { ok: false, out: "", why: "the server could not make a private directory"
+                + " for this document — try again" };
+        }
+        Some(dir) => {
+            let mutable has: String = "0";
+            if has_bindings {
+                has = "1";
+            }
+            let a: Int = file_write(dir + "/source.bmx", source);
+            let b: Int = file_write(dir + "/bindings.json", bindings);
+            let c: Int = file_write(dir + "/has", has);
+            let ran: Capture = os_capture_status("ulimit -v " + to_string(BMX_MEMORY_KB) + " && exec timeout "
+                + to_string(BMX_SECONDS) + " /proc/$PPID/exe --bmx " + op + " " + quoted(dir)
+                + " 2>/dev/null");
+            let g1: Bool = file_delete(dir + "/source.bmx");
+            let g2: Bool = file_delete(dir + "/bindings.json");
+            let g3: Bool = file_delete(dir + "/has");
+            let g4: Bool = file_remove_directory(dir);
+            if ran.code == 124 {
+                return Isolated { ok: false, out: "", why: "this document took longer than "
+                    + to_string(BMX_SECONDS) + " s to process and was stopped" };
+            }
+            if ran.code != 0 {
+                return Isolated { ok: false, out: "", why: "this document needed more than "
+                    + to_string(divide_floor(BMX_MEMORY_KB, 1024)) + " MB to process, so it was stopped."
+                    + " The usual causes are a very long line, which newlines fix, or a large value shown many"
+                    + " times" };
+            }
+            return Isolated { ok: true, out: ran.output, why: "" };
+        }
+    }
+}
+
+// One diagnostic as a line of tab-separated fields, the child's half of `diag_of_line`.
+pure function diag_line(d: Diag) -> String allocates {
+    let message: String = string_replace(string_replace(d.message, "\t", " "), "\n", " ");
+    return d.severity + "\t" + to_string(d.line) + "\t" + to_string(d.column) + "\t"
+        + to_string(d.end_line) + "\t" + to_string(d.end_column) + "\t" + to_string(d.byte_start)
+        + "\t" + to_string(d.byte_end) + "\t" + message;
+}
+
+pure function diags_of_lines(text: String) -> [Diag] allocates {
+    let mutable out: [Diag] = [];
+    let lines: [String] = string_split(text, "\n");
+    let mutable i: Int = 0;
+    while i < len(lines) {
+        let f: [String] = string_split(lines[i], "\t");
+        if len(f) == 8 {
+            let added: Int = push(out, Diag { severity: f[0], message: f[7],
+                line: string_to_int(f[1], 1), column: string_to_int(f[2], 1),
+                end_line: string_to_int(f[3], 1), end_column: string_to_int(f[4], 2),
+                byte_start: string_to_int(f[5], 0), byte_end: string_to_int(f[6], 0) });
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// The BMX check, in a child. A child that was stopped is one error at the top of the document.
+function check_bmx_isolated(source: String, bindings: String, has_bindings: Bool) -> [Diag]
+        touches commands, files, input, clock {
+    let got: Isolated = bmx_isolated("check", source, bindings, has_bindings);
+    if !got.ok {
+        let mutable out: [Diag] = [];
+        let added: Int = push(out, diag("error", got.why, 1, 1, 1, 2));
+        return out;
+    }
+    return diags_of_lines(got.out);
+}
+
+// The slot names, in a child; None when the document does not parse or the child was stopped.
+function bmx_slot_names_isolated(source: String) -> Option<[String]> touches commands, files, input, clock {
+    let got: Isolated = bmx_isolated("slots", source, "", false);
+    if !got.ok || !string_starts_with(got.out, "OK\n") {
+        return Option.None;
+    }
+    let mutable names: [String] = [];
+    let lines: [String] = string_split(substring(got.out, 3, len(got.out) - 3), "\n");
+    let mutable i: Int = 0;
+    while i < len(lines) {
+        if len(lines[i]) > 0 {
+            let added: Int = push(names, lines[i]);
+        }
+        i += 1;
+    }
+    return Option.Some(names);
+}
+
+// **The child's side**: `comet --bmx <op> <dir>`. It reads what `bmx_isolated` wrote, prints the answer
+// and exits; nothing it allocates outlives it, which is the point.
+function bmx_child(op: String, dir: String) -> Int touches files {
+    let source: String = file_read(dir + "/source.bmx");
+    let bindings: String = file_read(dir + "/bindings.json");
+    let has: Bool = file_read(dir + "/has") == "1";
+    if op == "check" {
+        let ds: [Diag] = check_bmx(source, bindings, has);
+        let mutable i: Int = 0;
+        while i < len(ds) {
+            print(diag_line(ds[i]));
+            i += 1;
+        }
+        return 0;
+    }
+    if op == "render" {
+        let values: Bindings = parse_bindings(bindings);
+        match bmx_to_html(source, values.values) {
+            Ok(page) => { print_exact("OK\n" + page); }
+            Error(e) => { print_exact("ERR\n" + e); }
+        }
+        return 0;
+    }
+    if op == "slots" {
+        match bmx_slot_names(source) {
+            None => { print_exact("ERR\n"); }
+            Some(names) => { print_exact("OK\n" + string_join(names, "\n")); }
+        }
+        return 0;
+    }
+    return 2;
+}
+
 function check_bmx(source: String, bindings_text: String, has_bindings: Bool) -> [Diag] {
     let mutable out: [Diag] = [];
     match bmx_check(source) {
@@ -569,7 +713,7 @@ function check_only(lang: String, source: String, bindings: String, has_bindings
         ds = check_burxt(source);
     }
     if lang == "bmx" {
-        ds = check_bmx(source, bindings, has_bindings);
+        ds = check_bmx_isolated(source, bindings, has_bindings);
     }
     if lang == "star" {
         let checked: StarChecked = check_star_full(source);
@@ -589,6 +733,26 @@ function check_only(lang: String, source: String, bindings: String, has_bindings
 // agent's edit is reviewed against what the visitor last had working without either of them asking.
 // A clean check then becomes that version.
 function check_source(store: Store, lang: String, source: String, bindings: String, has_bindings: Bool,
+        workspace: String, by: String, baseline: String, has_baseline: Bool) -> String
+        touches commands, files, input, clock, network {
+    let mutable turn: Int = checker_acquire(store, CHECKS_AT_ONCE);
+    let mutable waited: Int = 0;
+    while turn < 0 && waited < CHECK_WAIT_MS {
+        let slept: Bool = os_sleep(100);
+        waited += 100;
+        turn = checker_acquire(store, CHECKS_AT_ONCE);
+    }
+    if turn < 0 {
+        return error_json("busy — every checker is in use, try again in a moment");
+    }
+    let answer: String = check_held(store, lang, source, bindings, has_bindings, workspace, by, baseline,
+        has_baseline);
+    let released: Bool = unlock(turn);
+    return answer;
+}
+
+// `check_source` once it holds a checker.
+function check_held(store: Store, lang: String, source: String, bindings: String, has_bindings: Bool,
         workspace: String, by: String, baseline: String, has_baseline: Bool) -> String
         touches commands, files, input, clock, network {
     let result: String = check_only(lang, source, bindings, has_bindings);
@@ -786,18 +950,19 @@ pure function list_has(xs: [String], x: String) -> Bool {
     return false;
 }
 
-function bmx_review(before: String, after: String, against: String) -> String {
+function bmx_review(before: String, after: String, against: String) -> String
+        touches commands, files, input, clock {
     let none: [Change] = [];
     let mutable was: [String] = [];
     let mutable now: [String] = [];
-    match bmx_slot_names(before) {
+    match bmx_slot_names_isolated(before) {
         None => {
             return review_result("none", none, "The version to compare against does not parse, so there"
                 + " is nothing to compare with.", against);
         }
         Some(names) => { was = names; }
     }
-    match bmx_slot_names(after) {
+    match bmx_slot_names_isolated(after) {
         None => { return review_result("waiting", none, "The review waits for a document that parses.", against); }
         Some(names) => { now = names; }
     }
@@ -999,12 +1164,17 @@ function run_bmx(store: Store, source: String, bindings: String, workspace: Stri
         r.ms = ms_since(started);
         return r;
     }
-    match bmx_to_html(source, values.values) {
-        Ok(page) => {
-            r.html = with_asset_urls(store, workspace, page);
+    let got: Isolated = bmx_isolated("render", source, bindings, true);
+    if !got.ok {
+        r.stderr = got.why;
+        r.exit = 1;
+        let added: Int = push(r.diagnostics, diag("error", got.why, 1, 1, 1, 2));
+    } else {
+        if string_starts_with(got.out, "OK\n") {
+            r.html = with_asset_urls(store, workspace, substring(got.out, 3, len(got.out) - 3));
             r.exit = 0;
-        }
-        Error(e) => {
+        } else {
+            let e: String = string_trim(substring(got.out, 4, len(got.out) - 4));
             r.stderr = e;
             r.exit = 1;
             let added: Int = push(r.diagnostics, coded_diag(source, e));

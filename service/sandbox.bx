@@ -633,7 +633,8 @@ function run_docker(d: Declaration, reference: String, work: String, scratch: St
     let script: String =
         "docker run -d --name " + quoted(name) + " --network=none --read-only"
         + " --tmpfs /tmp:rw,exec,size=64m"
-        + " --memory " + to_string(memory) + "m --cpus " + to_string(d.vcpus)
+        + " --memory " + to_string(memory) + "m --memory-swap " + to_string(memory) + "m"
+        + " --cpus " + to_string(d.vcpus)
         + " --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges" + user
         + " --log-driver json-file --log-opt max-size=" + RUN_LOG_MAX + " --log-opt max-file="
         + to_string(RUN_LOG_FILES)
@@ -831,8 +832,13 @@ function run_staged(d: Declaration, reference: String, source: String, assets: S
                 let copied: Capture = os_capture_status("mkdir -p " + quoted(into)
                     + " && if [ -d " + quoted(work + "/" + collect) + " ]; then cp -R "
                     + quoted(work + "/" + collect) + "/. " + quoted(into) + "/; fi"
-                    + " && for f in " + quoted(work) + "/*.css; do [ -f \"$f\" ] && cp \"$f\" "
-                    + quoted(into) + "/showcase.css; done; true");
+                    + " && for f in " + quoted(work) + "/*.css; do [ -f \"$f\" ] && [ ! -L \"$f\" ] && cp \"$f\" "
+                    + quoted(into) + "/showcase.css; done"
+                    // **No symlink survives into what comet serves.** The build wrote into a host
+                    // directory, and a link there to `/etc/passwd` would be served as the preview's
+                    // file. `star-build` only compiles, so nothing is known to make one; this makes
+                    // that not matter (red team, 2026-12-26).
+                    + "; find " + quoted(into) + " -type l -delete 2>/dev/null; true");
             }
             // `scratch` came from `file_temp_directory`, so it is a fresh directory under the
             // temporary base with this process's pid in its name — never empty, never computed from

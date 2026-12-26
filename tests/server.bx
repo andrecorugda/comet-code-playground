@@ -1548,6 +1548,110 @@ if !tools_up {
     let a_stopped: Capture = os_capture_status("kill " + string_trim(a_started.output) + " 2>/dev/null; sleep 1.5; true");
 }
 
+print("");
+print("abuse: what the red team took the server down with stays fixed (2026-12-26)");
+// One 64 KiB BMX line with no newline grew quadratically inside a worker: past 3 GB, and the kernel
+// killed every comet process. It now runs in a child capped at 512 MB, so the WORKERS stay small.
+let long_line: Reply = post(port, "/api/check", check_body("bmx", string_repeat("a", 65536), ""), "10.7.0.1");
+let after_long: Int = workers_rss_kb(master);
+let a1: Int = check(tally, long_line.status == 200 && contains(long_line.body, "MB to process")
+    && get(port, "/api/status").status == 200 && after_long < 1048576,
+    "a 64 KiB BMX line is stopped in its own process, and the workers stay small",
+    clip(long_line.body) + " / workers " + to_string(divide_floor(after_long, 1024)) + " MB");
+let deep: Reply = post(port, "/api/check", string_repeat("[", 100000), "10.7.0.2");
+let a2: Int = check(tally, deep.status == 400 && contains(deep.body, "nests deeper")
+    && get(port, "/api/status").status == 200,
+    "100 KB of `[` is refused before `json_parse` can overflow a worker's stack", clip(deep.body));
+let batch_ws: String = text_of(field_of(parsed(post(port, "/api/workspace", "\{\}", "10.7.0.3").body), "id"));
+let one_call: String = "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"\}";
+let mutable calls: [String] = [];
+let mutable c17: Int = 0;
+while c17 < 17 {
+    let added: Int = push(calls, one_call);
+    c17 += 1;
+}
+let big_batch: Reply = mcp_post(port, batch_ws, "[" + string_join(calls, ",") + "]", "10.7.0.3", "");
+let a3: Int = check(tally, contains(big_batch.body, "at most 16"),
+    "an MCP batch of 17 is refused, because one worker answers the whole batch", clip(big_batch.body));
+let mutable made: Int = 0;
+let mutable refused_at: Int = 0;
+while made < 61 && refused_at == 0 {
+    let w: Reply = post(port, "/api/workspace", "\{\}", "10.7.0.4");
+    made += 1;
+    if w.status == 429 {
+        refused_at = made;
+    }
+}
+let a4: Int = check(tally, refused_at == 61, "one address may make 60 workspaces an hour, not 61",
+    "refused at " + to_string(refused_at));
+let big_ws: String = text_of(field_of(parsed(post(port, "/api/workspace", "\{\}", "10.7.0.5").body), "id"));
+let control: Reply = post(port, "/api/check", check_body("burxt", string_repeat(byte_as_string(1), 65536),
+    ",\"workspace\":" + json_string(big_ws)), "10.7.0.5");
+let feed: Reply = get(port, "/api/workspace/" + big_ws + "/events");
+let a5: Int = check(tally, feed.status == 200 && contains(feed.body, "too large to keep whole")
+    && len(feed.body) < 65536,
+    "an event whose source escapes to 384 KB is kept without it, so a small GET stays small",
+    to_string(len(feed.body)) + " bytes: " + clip(feed.body));
+// Slow-loris: connections from one address that send a byte now and then. Only a peer that is not
+// 127.0.0.1 is limited (that is the local proxy), so this needs the machine's own outside address.
+let own: Capture = os_capture_status("hostname -I 2>/dev/null | awk '\{print $1\}'");
+let octets: [String] = string_split(string_trim(own.output), ".");
+if len(octets) == 4 && octets[0] != "127" {
+    let o1: Int = string_to_int(octets[0], 0);
+    let o2: Int = string_to_int(octets[1], 0);
+    let o3: Int = string_to_int(octets[2], 0);
+    let o4: Int = string_to_int(octets[3], 0);
+    let mutable held: [Int] = [];
+    let mutable h: Int = 0;
+    while h < 4 {
+        match net_connect_ipv4(o1, o2, o3, o4, port) {
+            Some(fd) => {
+                let wrote: Option<Int> = net_write(fd, "GET / HTTP/1.1\r\n");
+                let kept: Int = push(held, fd);
+            }
+            None => { }
+        }
+        h += 1;
+    }
+    let slept: Bool = os_sleep(300);
+    let mutable fifth: String = "unconnected";
+    match net_connect_ipv4(o1, o2, o3, o4, port) {
+        Some(fd) => {
+            let bounded: Bool = net_set_timeouts(fd, 3);
+            let wrote: Option<Int> = net_write(fd, "GET / HTTP/1.1\r\n");
+            // The server closes without reading what was sent, so the kernel RESETS the connection,
+            // and `net_read` says None for a reset exactly as for a timeout. The clock tells them apart.
+            let asked_at: Int = micros_now();
+            match net_read(fd, 100) {
+                None => {
+                    if micros_now() - asked_at < 2000000 {
+                        fifth = "closed";
+                    } else {
+                        fifth = "still open after 3 s";
+                    }
+                }
+                Some(got) => {
+                    if len(got) == 0 { fifth = "closed"; } else { fifth = "answered: " + clip(got); }
+                }
+            }
+            let shut: Bool = net_close(fd);
+        }
+        None => { }
+    }
+    let visitor: Int = get(port, "/api/status").status;
+    let mutable k: Int = 0;
+    while k < len(held) {
+        let shut: Bool = net_close(held[k]);
+        k += 1;
+    }
+    let a6: Int = check(tally, len(held) == 4 && fifth == "closed" && visitor == 200,
+        "an address holding four connections has its fifth closed at accept, and visitors are still served",
+        to_string(len(held)) + " held, fifth " + fifth + ", visitor " + to_string(visitor));
+} else {
+    let a6: Int = skip(tally, "an address holding four connections has its fifth closed at accept",
+        "this machine has no outside IPv4 address to connect from");
+}
+
 let stopped: Capture = os_capture_status("kill " + master + " 2>/dev/null; sleep 1.5; true");
 let lingering: Capture = os_capture_status("ps -o pid= --ppid " + master + " 2>/dev/null | wc -l");
 let x_stop: Int = check(tally, string_to_int(string_trim(lingering.output), 1) == 0,

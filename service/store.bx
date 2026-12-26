@@ -166,6 +166,8 @@ function store_open(root: String) -> Store touches commands, files {
     let b: Bool = file_make_directory(root + "/runs");
     let c: Bool = file_make_directory(root + "/limits");
     let d: Bool = file_make_directory(root + "/slots");
+    let e: Bool = file_make_directory(root + "/checks");
+    let f: Bool = file_make_directory(root + "/conns");
     return Store { root: root };
 }
 
@@ -293,7 +295,22 @@ function assets_json(store: Store, id: String) -> String touches commands, files
 
 // ---- events -------------------------------------------------------------------------------------
 
-const EVENTS_KEPT: Int = 500;
+const EVENTS_KEPT: Int = 200;
+// The largest event kept whole. An honest 64 KiB source is about 70 KB as JSON; 64 KiB of control
+// bytes is 384 KB, because each escapes to six characters, and fifty of those made one small GET
+// answer 19.7 MB (red team, 2026-12-26). Past this the event keeps its result and says the source
+// was left out.
+const EVENT_MAX_BYTES: Int = 163840;
+// The most one page of events may hold, whatever the events are.
+const EVENTS_PAGE_MAX_BYTES: Int = 1048576;
+// **Below this much free disk, comet stops writing what visitors send** — new workspaces, events,
+// uploads — and says why, while checks and runs go on. Nothing else bounds the total: every workspace
+// is bounded, but anyone can make many. The janitor measures once a minute and leaves a flag file,
+// so the request path pays a `stat`, not a `df`.
+const DISK_FREE_MIN_KB: Int = 2097152;
+// How long a workspace holding images is kept unused. One without images goes after a day; one with
+// images used to be kept forever, so uploads filled the disk a little every hour.
+const WORKSPACE_WITH_ASSETS_MINUTES: Int = 10080;
 const EVENTS_PER_PAGE: Int = 50;
 
 function now_iso() -> String touches clock {
@@ -307,7 +324,7 @@ function now_iso() -> String touches clock {
 // Answers the event's number, or -1 when the workspace does not exist.
 function record_event(store: Store, workspace: String, kind: String, lang: String, source: String,
         result: String, by: String) -> Int touches files, input, clock, network {
-    if !workspace_exists(store, workspace) {
+    if !workspace_exists(store, workspace) || disk_low(store) {
         return 0 - 1;
     }
     let dir: String = workspace_dir(store, workspace);
@@ -320,9 +337,14 @@ function record_event(store: Store, workspace: String, kind: String, lang: Strin
     if len(string_trim(body)) == 0 {
         body = "null";
     }
-    let event: String = "\{\"n\":" + to_string(n) + ",\"kind\":" + q(kind) + ",\"lang\":" + q(lang)
-        + ",\"source\":" + q(source) + ",\"result\":" + body + ",\"by\":" + q(by)
+    let mutable event: String = "\{\"n\":" + to_string(n) + ",\"kind\":" + q(kind) + ",\"lang\":"
+        + q(lang) + ",\"source\":" + q(source) + ",\"result\":" + body + ",\"by\":" + q(by)
         + ",\"at\":" + q(now_iso()) + "\}";
+    if len(event) > EVENT_MAX_BYTES {
+        event = "\{\"n\":" + to_string(n) + ",\"kind\":" + q(kind) + ",\"lang\":" + q(lang)
+            + ",\"source\":null,\"note\":\"this event was too large to keep whole, so its source was"
+            + " left out\",\"result\":" + body + ",\"by\":" + q(by) + ",\"at\":" + q(now_iso()) + "\}";
+    }
     let wrote: Bool = write_atomically(dir + "/events/" + to_string(n) + ".json", event);
     let counted: Bool = write_atomically(dir + "/seq", to_string(n));
     if n > EVENTS_KEPT {
@@ -359,7 +381,7 @@ function events_json(store: Store, workspace: String, after: Int) -> String touc
     let mutable out: String = "\{\"events\":[";
     let mutable shown: Int = 0;
     let mutable n: Int = from;
-    while n <= seq && shown < EVENTS_PER_PAGE {
+    while n <= seq && shown < EVENTS_PER_PAGE && len(out) < EVENTS_PAGE_MAX_BYTES {
         match file_read_maybe(dir + "/events/" + to_string(n) + ".json") {
             Some(text) => {
                 if shown > 0 {
@@ -470,10 +492,83 @@ function slot_acquire(store: Store, slots: Int) -> Int touches files, network {
     return 0 - 1;
 }
 
+// A free checker's lock, held, or -1 when all `n` are taken. The same shape as a sandbox slot, for the
+// compilers a check starts on the host: each may use `CHECK_MEMORY_KB`, and without a count sixteen
+// parallel checks from one address could have asked for 32 GB (red team, 2026-12-26).
+function checker_acquire(store: Store, n: Int) -> Int touches files, network {
+    let mutable i: Int = 0;
+    while i < n {
+        let fd: Int = try_lock(store.root + "/checks/" + to_string(i));
+        if fd >= 0 {
+            return fd;
+        }
+        i += 1;
+    }
+    return 0 - 1;
+}
+
+// One of the `n` connections an address may have open at once, held, or -1 when all are taken. Held
+// from accept until the connection closes; a worker that dies releases it with its descriptors.
+function connection_hold(store: Store, ip: String, n: Int) -> Int touches files, network {
+    let key: String = address_key(ip);
+    let mutable i: Int = 0;
+    while i < n {
+        let fd: Int = try_lock(store.root + "/conns/" + key + "-" + to_string(i));
+        if fd >= 0 {
+            return fd;
+        }
+        i += 1;
+    }
+    return 0 - 1;
+}
+
 // ---- cleaning up --------------------------------------------------------------------------------
 
-// Runs older than a day, workspaces older than a day that hold no assets and have had no event for a
-// day, and rate-limit windows nobody has touched for two hours.
+// Whether the janitor last found the data directory short of space (see `DISK_FREE_MIN_KB`).
+function disk_low(store: Store) -> Bool touches files {
+    // `file_size`, not `file_exists`, which forks `test -e`: this runs on every write a visitor makes.
+    match file_size(store.root + "/disk-low") {
+        Some(n) => { return true; }
+        None => { return false; }
+    }
+}
+
+// Measures the data directory's free space and sets or clears the flag `disk_low` reads. A `df` that
+// cannot be read clears it: a broken measurement must not stop the service.
+function disk_watch(store: Store) -> Bool touches commands, files, input, clock {
+    if len(store.root) == 0 {
+        return false;
+    }
+    let df: Capture = os_capture_status("df -Pk " + quoted(store.root) + " 2>/dev/null | tail -1");
+    let mutable fields: [String] = [];
+    let words: [String] = string_split(string_trim(df.output), " ");
+    let mutable i: Int = 0;
+    while i < len(words) {
+        if len(words[i]) > 0 {
+            let kept: Int = push(fields, words[i]);
+        }
+        i += 1;
+    }
+    let mutable low: Bool = false;
+    if df.code == 0 && len(fields) >= 4 {
+        let free: Int = string_to_int(fields[3], 0 - 1);
+        low = free >= 0 && free < DISK_FREE_MIN_KB;
+    }
+    let flag: String = store.root + "/disk-low";
+    if low {
+        if !file_exists(flag) {
+            let wrote: Int = file_write(flag, now_iso());
+        }
+    } else {
+        if file_exists(flag) {
+            let gone: Bool = file_delete(flag);
+        }
+    }
+    return low;
+}
+
+// Runs older than a day, workspaces unused for a day (a week when they hold images), and rate-limit
+// windows nobody has touched for two hours.
 //
 // **`find -mindepth 1 -maxdepth 1` under a path this file built**, never a computed path handed to
 // `rm -rf` on its own. The data directory is checked to be non-empty first: `rm -rf "" /runs/*` is
@@ -486,6 +581,8 @@ function cleanup(store: Store) -> Int touches commands, files, input, clock {
         + " -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec rm -rf \{\} + 2>/dev/null");
     let limits: Capture = os_capture_status("find " + quoted(store.root + "/limits")
         + " -mindepth 1 -maxdepth 1 -type f -mmin +120 -delete 2>/dev/null");
+    let conns: Capture = os_capture_status("find " + quoted(store.root + "/conns")
+        + " -mindepth 1 -maxdepth 1 -type f -mmin +120 -delete 2>/dev/null");
     let old: Capture = os_capture_status("find " + quoted(store.root + "/workspaces")
         + " -mindepth 1 -maxdepth 1 -type d -mmin +1440 2>/dev/null");
     let candidates: [String] = string_lines(old.output);
@@ -495,9 +592,13 @@ function cleanup(store: Store) -> Int touches commands, files, input, clock {
         let dir: String = string_trim(candidates[i]);
         let slash: Int = string_rfind(dir, "/");
         let id: String = substring(dir, slash + 1, len(dir) - slash - 1);
-        if is_id(id, WORKSPACE_ID_LENGTH) && len(asset_names(store, id)) == 0 {
-            let recent: Capture = os_capture_status("find " + quoted(dir) + " -mmin -1440 -type f"
-                + " 2>/dev/null | head -1");
+        let mutable idle: Int = 1440;
+        if is_id(id, WORKSPACE_ID_LENGTH) && len(asset_names(store, id)) > 0 {
+            idle = WORKSPACE_WITH_ASSETS_MINUTES;
+        }
+        if is_id(id, WORKSPACE_ID_LENGTH) {
+            let recent: Capture = os_capture_status("find " + quoted(dir) + " -mmin -" + to_string(idle)
+                + " -type f 2>/dev/null | head -1");
             if len(string_trim(recent.output)) == 0 {
                 let gone: Capture = os_capture_status("rm -rf " + quoted(workspace_dir(store, id)));
                 removed += 1;
