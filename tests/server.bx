@@ -462,9 +462,9 @@ function door_get(port: Int, path: String, host: String) -> String touches netwo
 // "unknown type `TlsServer`", which names the symptom and not the cause. app.bx says the same.
 pure function comet_build_advice(output: String) -> String allocates {
     if string_contains(output, "TlsServer") || string_contains(output, "tls_server_") {
-        return "comet needs Burxt 1.8.0 or later, the first release whose std/tls.bx ships"
+        return "comet needs Burxt 1.8.1 or later; 1.8.0 is the first release whose std/tls.bx ships"
             + " `tls_server_context`, and this compiler's library does not have it. Install Burxt"
-            + " 1.8.0 (deploy/README.md, step 3), or point BURXT_LIB at a 1.8.0 library.";
+            + " 1.8.1 (deploy/README.md, step 3), or point BURXT_LIB at a 1.8.1 library.";
     }
     if string_contains(output, "lssl") || string_contains(output, "lcrypto")
         || string_contains(output, "undefined reference to `SSL_") {

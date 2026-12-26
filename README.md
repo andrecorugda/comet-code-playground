@@ -34,7 +34,7 @@ calls a model, so it costs the host nothing per visitor.
 
 ## Run it on your machine
 
-You need Burxt 1.8.0 or later (`burxt --version`), a C compiler, OpenSSL's development files, and
+You need Burxt 1.8.1 or later (`burxt --version`), a C compiler, OpenSSL's development files, and
 Docker for the Run button.
 
 ```sh
@@ -49,7 +49,7 @@ Checking works without Docker; only Run needs it. Press Enter to stop.
 ## Host it
 
 [`deploy/README.md`](deploy/README.md) takes a fresh Ubuntu 24.04 server to a public HTTPS comet,
-step by step: DNS, Burxt 1.8.0, a `comet` user, the sandbox images, a Let's Encrypt certificate
+step by step: DNS, Burxt 1.8.1, a `comet` user, the sandbox images, a Let's Encrypt certificate
 through certbot, a systemd unit, and the firewall. comet serves HTTPS itself (no nginx or Caddy) and
 picks up a renewed certificate without a restart.
 

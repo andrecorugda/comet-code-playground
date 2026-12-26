@@ -5,8 +5,8 @@
 //     ./comet --port 8080 --workers 4 --data /var/lib/comet --web web --sandboxes 4
 //     ./comet --provision              # build every environment's sandbox image, then exit
 //
-//     # -lssl -lcrypto because std/tls.bx binds OpenSSL. Needs Burxt 1.8.0 or later, the first
-//     # release that ships `tls_server_context`.
+//     # -lssl -lcrypto because std/tls.bx binds OpenSSL. Needs Burxt 1.8.1 or later: 1.8.0 ships
+//     # `tls_server_context`, and 1.8.1 makes std/json.bx linear (1.8.0's cost a worker 13.7 GB).
 //     ./comet --tls-cert /etc/letsencrypt/live/play.burxt-lang.org/fullchain.pem \
 //             --tls-key  /etc/letsencrypt/live/play.burxt-lang.org/privkey.pem \
 //             --domain play.burxt-lang.org --data /var/lib/comet
