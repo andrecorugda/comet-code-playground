@@ -31,7 +31,23 @@ use "std/json.bx";
 use "std/net.bx";
 use "std/os.bx";
 
-class Tally { ran: Int, broken: Int }
+class Tally { ran: Int, broken: Int, skipped: Int }
+
+// A check that cannot run here, said out loud. On CI (`CI=true`) a skip fails the suite: the runner has
+// Docker, so a skipped run there is a hole, not a limitation.
+function skip(mutable tally: Tally, name: String, why: String) -> Int {
+    tally.skipped += 1;
+    print("  skip  " + name);
+    print("        " + why);
+    return 0;
+}
+
+pure function clip(text: String) -> String allocates {
+    if len(text) > 400 {
+        return substring(text, 0, 400) + "…";
+    }
+    return text;
+}
 
 function check(mutable tally: Tally, ok: Bool, name: String, detail: String) -> Int {
     tally.ran += 1;
@@ -355,6 +371,13 @@ match net_listen_any_port(4) {
         let freed: Bool = net_close(fd);
     }
 }
+// With Docker, the sandbox images are provisioned into this server's data directory, so Run really runs
+// and a star preview really builds (cached images make this quick). Without it, those checks skip.
+let docker_up: Bool = os_capture_status("docker info >/dev/null 2>&1").code == 0;
+if docker_up {
+    let provisioned: Capture = os_capture_status(file_quote(server_binary) + " --provision --data "
+        + file_quote(scratch + "/data") + " 2>&1");
+}
 let started: Capture = os_capture_status(file_quote(server_binary) + " --port " + to_string(port)
     + " --workers 3 --data " + file_quote(scratch + "/data") + " --web web >"
     + file_quote(scratch + "/server.log") + " 2>&1 & echo $!");
@@ -426,7 +449,7 @@ let mutable address: String = origin + "/";
 if prove { address = origin + "/no-such-page"; }
 let went: Json = call(cdp, "Page.navigate", "\{\"url\":" + q(address) + "\}");
 
-let mutable tally: Tally = Tally { ran: 0, broken: 0 };
+let mutable tally: Tally = Tally { ran: 0, broken: 0, skipped: 0 };
 
 // ---- 1. it mounts, first and fatally ---------------------------------------------------------------
 let mounted: Bool = until(cdp, "!!document.querySelector('.ed') && !!document.querySelector('.seg-btn.on')", 15000);
@@ -661,6 +684,88 @@ let c22: Int = check(tally, rv3 && flagged && contains(review_said, "WEAKENED") 
     "deleting a `requires` from a sample turns What changed red and names the lost contract",
     "sample open: " + to_string(rv3) + ", tab flagged: " + to_string(flagged) + ", review says: " + review_said);
 
+// ---- 15. programs that are not samples: typed in, run, and what the visitor SEES ------------------
+// Every check above opens a sample or types a line. These are whole programs nobody wrote for the
+// page: an algorithm, a document and a component, each run the way a visitor runs one.
+let algo: String = "use \"std/string.bx\";\n\n// Euclid's algorithm. The contracts are what keep it honest: no negative input reaches the loop.\nfunction gcd(a: Int, b: Int) -> Int\n    requires a >= 0\n    requires b >= 0\n\{\n    let mutable x: Int = a;\n    let mutable y: Int = b;\n    while y != 0 \{\n        let t: Int = remainder(x, y);\n        x = y;\n        y = t;\n    \}\n    return x;\n\}\n\n// The primes below n, by the sieve of Eratosthenes.\nfunction primes_below(n: Int) -> [Int]\n    requires n >= 2\n\{\n    let mutable composite: [Bool] = [];\n    let mutable i: Int = 0;\n    while i < n \{\n        let a: Int = push(composite, false);\n        i += 1;\n    \}\n    let mutable found: [Int] = [];\n    let mutable p: Int = 2;\n    while p < n \{\n        if !composite[p] \{\n            let b: Int = push(found, p);\n            let mutable m: Int = p * p;\n            while m < n \{\n                composite[m] = true;\n                m += p;\n            \}\n        \}\n        p += 1;\n    \}\n    return found;\n\}\n\nfunction joined(xs: [Int]) -> String \{\n    let mutable parts: [String] = [];\n    let mutable i: Int = 0;\n    while i < len(xs) \{\n        let a: Int = push(parts, to_string(xs[i]));\n        i += 1;\n    \}\n    return string_join(parts, \" \");\n\}\n\nprint(\"gcd(1071, 462) = \" + to_string(gcd(1071, 462)));\nprint(\"primes below 50: \" + joined(primes_below(50)));\n";
+let notes: String = "# Trip planner\n\n## Packing\n\n- **Passport** and tickets\n- A charger for every device\n- One book, *not three*\n\n## Budget\n\nFlights are the largest cost. Read [the fare rules](https://example.com/fares) before you book.\n\n> Leave a day spare at the end: plans slip.\n";
+let poll: String = "===bx\nuse \"std/string.bx\";\n\nclass Model \{ yes: Int, no: Int \}\n\nenum Msg \{ Yes, No \}\n\npure function update(msg: Msg, m: Model) -> Model \{\n    match msg \{\n        Yes => \{ return Model \{ yes: m.yes + 1, no: m.no \}; \}\n        No  => \{ return Model \{ yes: m.yes, no: m.no + 1 \}; \}\n    \}\n\}\n\npure function verdict(m: Model) -> String allocates \{\n    if m.yes + m.no == 0 \{ return \"No votes yet\"; \}\n    if m.yes > m.no \{ return \"Yes leads \" + to_string(m.yes) + \" to \" + to_string(m.no); \}\n    if m.no > m.yes \{ return \"No leads \" + to_string(m.no) + \" to \" + to_string(m.yes); \}\n    return \"Tied at \" + to_string(m.yes);\n\}\n\npure function to_text(m: Model) -> String allocates \{ return to_string(m.yes) + \",\" + to_string(m.no); \}\nfunction from_text(text: String) -> Model \{\n    let parts: [String] = string_split(text, \",\");\n    if len(parts) != 2 \{ return Model \{ yes: 0, no: 0 \}; \}\n    return Model \{ yes: string_to_int(parts[0], 0), no: string_to_int(parts[1], 0) \};\n\}\n===\n\n:props: model: Model\n:!props:\n\n:div: class=poll\n    :p: class=verdict child=\{verdict(model)\} :!p:\n    :button: class=vote-yes child=Yes on:click=Msg.Yes :!button:\n    :button: class=vote-no child=No on:click=Msg.No :!button:\n:!div:\n";
+
+// A document: typed into BMX, run, and its rendered HTML in the Preview frame.
+let n1: Bool = click(cdp, ".seg .seg-btn:nth-child(2)")
+    && until(cdp, "document.querySelector('.app').className.includes('lang-bmx')", 3000);
+let n2: Bool = clear_editor(cdp);
+let n3: Int = type_text(cdp, notes);
+let n4: Bool = until(cdp, "document.querySelector('.ed').value.includes('plans slip')", 3000)
+    && click(cdp, ".btn.run");
+let n5: String = look(cdp, "(() => \{ const t = [...document.querySelectorAll('button.tab')].find(b => b.textContent.trim() === 'Preview'); if (t) t.id = 'pv-tab'; return !!t; \})()");
+let n6: Bool = click(cdp, "#pv-tab");
+let doc_shown: Bool = until(cdp, "(document.querySelector('iframe.frame')?.getAttribute('srcdoc') ?? '').includes('<h1>Trip planner</h1>')", 15000);
+let frame_doc: String = look(cdp, "document.querySelector('iframe.frame')?.getAttribute('srcdoc') ?? ''");
+let c23: Int = check(tally, n1 && doc_shown && contains(frame_doc, "<em>not three</em>")
+    && contains(frame_doc, "<a href=\"https://example.com/fares\">the fare rules</a>")
+    && contains(frame_doc, "<blockquote>"),
+    "a BMX document nobody wrote as a sample renders in the Preview: headings, list, emphasis, link, quote",
+    "switched: " + to_string(n1) + ", frame holds: " + clip(frame_doc));
+
+// An algorithm: typed into Burxt, run in the sandbox, and its output in the console.
+let ga1: Bool = click(cdp, ".seg .seg-btn:nth-child(1)")
+    && until(cdp, "document.querySelector('.app').className.includes('lang-burxt')", 3000);
+if docker_up {
+    let ga2: Bool = clear_editor(cdp);
+    let ga3: Int = type_text(cdp, algo);
+    let ga4: Bool = until(cdp, "document.querySelector('.ed').value.includes('primes below 50')", 3000)
+        && click(cdp, ".btn.run");
+    let printed: Bool = until(cdp, "(document.querySelector('.out')?.innerText ?? '').includes('primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47')", 60000);
+    let console_said: String = look(cdp, "(document.querySelector('.out')?.innerText ?? '') + ' | ' + (document.querySelector('.err')?.innerText ?? '')");
+    let c24: Int = check(tally, ga1 && printed && contains(console_said, "gcd(1071, 462) = 21"),
+        "a sieve and Euclid's algorithm, typed in, run in the sandbox, print the right answers",
+        "console: " + clip(console_said));
+} else {
+    let c24: Int = skip(tally, "a sieve and Euclid's algorithm, typed in, run in the sandbox",
+        "Docker does not answer here, so nothing can run");
+}
+
+// A component: typed into star, built, and then USED: its preview opened and clicked.
+let sa1: Bool = click(cdp, ".seg .seg-btn:nth-child(3)")
+    && until(cdp, "document.querySelector('.app').className.includes('lang-star')", 3000);
+if docker_up {
+    let sa2: Bool = clear_editor(cdp);
+    let sa3: Int = type_text(cdp, poll);
+    let sa4: Bool = until(cdp, "document.querySelector('.ed').value.includes('Tied at')", 3000)
+        && click(cdp, ".btn.run");
+    let sa5: String = look(cdp, "(() => \{ const t = [...document.querySelectorAll('button.tab')].find(b => b.textContent.trim() === 'Preview'); if (t) t.id = 'pv-tab'; return !!t; \})()");
+    let sa6: Bool = click(cdp, "#pv-tab");
+    let built: Bool = until(cdp, "!!document.querySelector('iframe.frame')?.getAttribute('src')", 120000);
+    let src: String = look(cdp, "document.querySelector('iframe.frame')?.getAttribute('src') ?? ''");
+    // The frame is sandboxed to an opaque origin, which this page cannot look inside. So the tab goes
+    // to the preview itself, as a visitor opening it in a tab would, and clicks its buttons there.
+    // Last of all, because it leaves the playground.
+    let mutable url: String = src;
+    if !string_starts_with(url, "http") {
+        url = origin + url;
+    }
+    let mutable voted: String = "";
+    let mutable fresh: Bool = false;
+    if built && len(src) > 0 {
+        let opened: Json = call(cdp, "Page.navigate", "\{\"url\":" + q(url) + "\}");
+        fresh = until(cdp, "(document.querySelector('.verdict')?.textContent ?? '') === 'No votes yet'", 20000);
+        let va1: Bool = click(cdp, ".vote-yes");
+        let va2: Bool = until(cdp, "(document.querySelector('.verdict')?.textContent ?? '') === 'Yes leads 1 to 0'", 5000)
+            && click(cdp, ".vote-yes");
+        let va3: Bool = until(cdp, "(document.querySelector('.verdict')?.textContent ?? '') === 'Yes leads 2 to 0'", 5000)
+            && click(cdp, ".vote-no");
+        let va4: Bool = until(cdp, "(document.querySelector('.verdict')?.textContent ?? '') === 'Yes leads 2 to 1'", 5000);
+        voted = look(cdp, "document.querySelector('.verdict')?.textContent ?? ''");
+    }
+    let c25: Int = check(tally, sa1 && built && fresh && voted == "Yes leads 2 to 1",
+        "a star component nobody wrote as a sample builds, shows in the Preview, and answers clicks",
+        "built: " + to_string(built) + " (" + src + "), fresh: " + to_string(fresh) + ", after Yes, Yes, No: `" + voted + "`");
+} else {
+    let c25: Int = skip(tally, "a star component nobody wrote as a sample builds and answers clicks",
+        "Docker does not answer here, so no preview can be built");
+}
+
 let x: Int = stop(server_pid, chrome_pid);
 let tidy: Capture = os_capture_status("rm -rf " + file_quote(scratch));
 
@@ -678,8 +783,17 @@ if tally.broken > 0 {
     print(to_string(tally.broken) + " of " + to_string(tally.ran) + " things wrong in the browser");
     exit(1);
 }
-if tally.ran != 22 {
-    print("only " + to_string(tally.ran) + " of 22 checks ran");
+if tally.ran + tally.skipped != 25 {
+    print("only " + to_string(tally.ran + tally.skipped) + " of 25 checks ran");
     exit(1);
 }
-print("22 checks in a real Chrome, by real clicks and keys: the playground works");
+if tally.skipped > 0 {
+    if os_env_or("CI", "") == "true" {
+        print(to_string(tally.skipped) + " check(s) skipped on CI, where Docker is there: a skip here is a hole");
+        exit(1);
+    }
+    print(to_string(tally.ran) + " checks in a real Chrome passed; " + to_string(tally.skipped)
+        + " skipped because Docker does not answer here");
+    exit(0);
+}
+print("25 checks in a real Chrome, by real clicks and keys: the playground works");
