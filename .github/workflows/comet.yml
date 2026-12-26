@@ -123,7 +123,7 @@ jobs:
           (cd "$work" && star-build Playground.sbmx playground build)
           sha256sum "$work/build/playground.wasm" web/playground.wasm
           cmp "$work/build/playground.wasm" web/playground.wasm || {
-            echo "web/playground.wasm is stale: rebuild it (see deploy/README.md) and commit it"; exit 1; }
+            echo "web/playground.wasm is stale: rebuild it (README.md, Rebuilding the page) and commit it"; exit 1; }
 
       - name: Samples (every one passes its language's tool, and ui/samples.bx is current)
         run: |

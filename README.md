@@ -77,6 +77,25 @@ What a public host needs, and has:
 | `web/` | What the browser loads: the page, the stylesheet, the compiled component, star's driver |
 | `deploy/` | Hosting: the guide and the systemd unit |
 
+### Rebuilding the page
+
+`web/playground.wasm` is committed, so a server never needs a wasm toolchain. Rebuild it after
+changing `Playground.sbmx` or `ui/`, **and after moving to a new Burxt**, because the component
+compiles Burxt's standard library in with it. CI rebuilds it and refuses a stale copy. The
+bytes depend on the linker, so use the one CI pins, Rust 1.97.1's `rust-lld`; nothing compiles
+Rust.
+
+```sh
+rustup toolchain install 1.97.1 --profile minimal
+star=.burxt/packages/https---github-com-andrecorugda-star-burxt-v0-3-0   # the tag burxt.lock pins
+cp -r "$star" /tmp/star && (cd /tmp/star && burxt fetch && mkdir -p bin \
+  && burxt build examples/build.bx -o bin/star-build \
+  && burxt build examples/generate.bx -o bin/star-generate)
+mkdir -p /tmp/page/build && cp -r ui /tmp/page/ui && cp -r ui /tmp/page/build/ui && cp Playground.sbmx /tmp/page/
+(cd /tmp/page && PATH="/tmp/star/bin:$PATH" star-build Playground.sbmx playground build)
+cp /tmp/page/build/playground.wasm web/playground.wasm
+```
+
 ## Tests
 
 ```sh
@@ -85,8 +104,8 @@ burxt build tests/browser.bx -o /tmp/comet-browser-test && /tmp/comet-browser-te
 ```
 
 `tests/server.bx` checks every answer the API promises over a real socket, including the sandbox,
-MCP, and HTTPS with a certificate made at test time (117 checks). `tests/browser.bx` drives real
-Chrome with real clicks and keys (21 checks). Both are Burxt, and both fail every check when the
+MCP, and HTTPS with a certificate made at test time. `tests/browser.bx` drives real Chrome with
+real clicks and keys. Both are Burxt, and both fail every check when the
 behaviour they guard is broken on purpose (`-- --prove-it`).
 
 ## Licence
