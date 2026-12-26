@@ -12,6 +12,9 @@ real server should remove each mark once its command has worked.
 
 Replace `play.burxt-lang.org` with your own name throughout, in `deploy/comet.service` too.
 
+**On Google Cloud:** start with [gcp.md](gcp.md). It creates the VM, its fixed address, the firewall and
+the DNS record, and then sends you back here at step 2.
+
 ## 0. What you need
 
 - A server with a public IPv4 address, 2+ CPUs and 4+ GB RAM (sixteen workers, four sandboxes).
