@@ -6,7 +6,9 @@ use "bmx/burxt/bmx.bx";
 
 // Writes `ui/samples.bx` from the files in `ui/samples/`, and refuses to if any sample is broken.
 //
-//     burxt run ui/make-samples.bx        (from the repository root; `star-build` on PATH)
+//     burxt run ui/make-samples.bx            (from the repository root; `star-build` on PATH)
+//     burxt run ui/make-samples.bx --check    (CI: writes nothing; fails if a sample is broken or if
+//                                              ui/samples.bx is not exactly what this would write)
 //
 // The samples are real files so the tool that owns each language can judge them, and that is done
 // HERE, before anything is written: every Burxt sample must pass `burxt check`, every BMX sample
@@ -145,6 +147,8 @@ let entries: [Entry] = [
         file: "star-5-todos.sbmx", values: "" },
 ];
 
+let checking: Bool = os_arg_count() > 1 && os_arg(1) == "--check";
+
 let mutable scratch: String = "";
 match file_temp_directory("samples") {
     None => { print_error("make-samples: no scratch directory"); exit(1); }
@@ -178,6 +182,17 @@ out = out + "    ];\n\}\n";
 if broken > 0 {
     print_error("make-samples: " + to_string(broken) + " sample(s) broken, so ui/samples.bx was NOT written.");
     exit(1);
+}
+// A stale ui/samples.bx means the page offers code that differs from the file that was checked, so in
+// --check mode a difference fails just as a broken sample does.
+if checking {
+    if read_file("ui/samples.bx") != out {
+        print_error("make-samples --check: ui/samples.bx is not what ui/samples/ generates. Run"
+            + " `burxt run ui/make-samples.bx` and commit the result.");
+        exit(1);
+    }
+    print("ui/samples.bx is current: " + to_string(len(entries)) + " samples, all ok");
+    exit(0);
 }
 let w: Int = file_write("ui/samples.bx", out);
 print("wrote ui/samples.bx with " + to_string(len(entries)) + " samples");

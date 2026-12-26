@@ -1,0 +1,152 @@
+# not-burxt: platform — GitHub Actions reads only YAML; every check this file runs is a Burxt program (tests/server.bx, tests/browser.bx, ui/make-samples.bx) or a byte comparison
+#
+# comet's CI: the published Burxt 1.8.0, the server's full suite with Docker, the samples, the page's
+# bytes, and the page itself in Chrome by real clicks.
+#
+# **Every step runs under `set -o pipefail`, set twice.** The shell below carries `-o pipefail`, and each
+# step says it again so a step copied elsewhere keeps it. GitHub's default bash is `-e` without
+# pipefail, and in Burxt's own CI a `| tee` hid every cargo failure for thirty versions. Nothing here
+# pipes a test's output: it goes to a file, the status is kept, the file is printed, the status returned.
+#
+# **A skip is a failure here.** tests/server.bx reports a check it could not run as SKIPPED and never as
+# a pass, which is honest on a laptop without Docker. GitHub's Ubuntu runners have Docker, so a skip on
+# CI means a sandbox that did not provision, and a green tick over it would be a silent hole.
+
+name: comet
+
+on:
+  push:
+  pull_request:
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+
+jobs:
+  test:
+    # Pinned: `ubuntu-latest` moved once to a release apt.llvm.org did not serve, and Burxt's CI went red
+    # for a reason that had nothing to do with Burxt.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages (OpenSSL headers, a wasm linker)
+        run: |
+          set -o pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev lld
+          # star-build links wasm with `wasm-ld`; Ubuntu's lld puts it under llvm-18 only.
+          command -v wasm-ld >/dev/null || sudo ln -s /usr/lib/llvm-18/bin/wasm-ld /usr/local/bin/wasm-ld
+          wasm-ld --version
+
+      - name: Burxt 1.8.0, the published release, checked against SHA256SUMS
+        # Exactly deploy/README.md step 3, so the guide's install is exercised on every push.
+        run: |
+          set -o pipefail
+          cd /tmp
+          ARCH=$(uname -m)
+          curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.8.0/burxt-1.8.0-linux-$ARCH.tar.gz
+          curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.8.0/SHA256SUMS
+          grep "linux-$ARCH.tar.gz" SHA256SUMS | sha256sum -c -
+          tar xzf burxt-1.8.0-linux-$ARCH.tar.gz
+          cd burxt-1.8.0-linux-$ARCH
+          sudo cp burxt /usr/local/bin/
+          sudo mkdir -p /usr/local/lib/burxt && sudo cp -r lib/* /usr/local/lib/burxt/
+          burxt --version
+          burxt --version | grep -q '^burxt 1\.8\.0'
+
+      - name: burxt fetch (star and bmx at the commits burxt.lock records)
+        run: |
+          set -o pipefail
+          burxt fetch
+          git diff --exit-code burxt.lock
+
+      - name: Locate the pinned star package and check it is the locked commit
+        run: |
+          set -o pipefail
+          tag=$(awk '$1 == "package" && $2 == "star" { print $4 }' burxt.lock)
+          commit=$(awk '$1 == "package" && $2 == "star" { print $5 }' burxt.lock)
+          dir=".burxt/packages/https---github-com-andrecorugda-star-burxt-${tag//./-}"
+          test -f "$dir/star.bx" || { echo "no fetched star package at $dir"; ls .burxt/packages; exit 1; }
+          got=$(git -C "$dir" rev-parse HEAD)
+          test "$got" = "$commit" || { echo "star package is at $got, burxt.lock says $commit"; exit 1; }
+          echo "STAR_DIR=$PWD/$dir" >> "$GITHUB_ENV"
+          echo "star $tag at $commit"
+
+      - name: Build star's tools from the pinned star
+        # A copy, because star's own dependency (bmx) is fetched into it and the package is comet's.
+        run: |
+          set -o pipefail
+          cp -r "$STAR_DIR" "$RUNNER_TEMP/star"
+          cd "$RUNNER_TEMP/star"
+          burxt fetch
+          mkdir -p "$RUNNER_TEMP/bin"
+          burxt build examples/build.bx -o "$RUNNER_TEMP/bin/star-build"
+          burxt build examples/generate.bx -o "$RUNNER_TEMP/bin/star-generate"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Build comet
+        run: |
+          set -o pipefail
+          burxt build service/comet.bx -o comet -lssl -lcrypto
+
+      - name: The page's driver is star's, byte for byte
+        run: |
+          set -o pipefail
+          cmp web/app.js "$STAR_DIR/examples/app.js"
+          cmp web/reconcile.js "$STAR_DIR/examples/reconcile.js"
+          echo "web/app.js and web/reconcile.js are star's own"
+
+      - name: web/playground.wasm is what Playground.sbmx builds to
+        # Measured before this was written: two builds in different directories gave the same sha256 as
+        # the committed file, so the build is deterministic and the comparison is exact.
+        run: |
+          set -o pipefail
+          work="$RUNNER_TEMP/page"
+          mkdir -p "$work/build"
+          cp -r ui "$work/ui"
+          cp -r ui "$work/build/ui"
+          cp Playground.sbmx "$work/"
+          (cd "$work" && star-build Playground.sbmx playground build)
+          sha256sum "$work/build/playground.wasm" web/playground.wasm
+          cmp "$work/build/playground.wasm" web/playground.wasm || {
+            echo "web/playground.wasm is stale: rebuild it (see deploy/README.md) and commit it"; exit 1; }
+
+      - name: Samples (every one passes its language's tool, and ui/samples.bx is current)
+        run: |
+          set -o pipefail
+          burxt build ui/make-samples.bx -o "$RUNNER_TEMP/make-samples"
+          "$RUNNER_TEMP/make-samples" --check
+          git diff --exit-code ui/
+
+      - name: tests/server.bx, with Docker, and no check skipped
+        run: |
+          set -o pipefail
+          docker info --format 'docker {{.ServerVersion}}'
+          burxt build tests/server.bx -o "$RUNNER_TEMP/server-test"
+          status=0
+          "$RUNNER_TEMP/server-test" > "$RUNNER_TEMP/server.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/server.txt"
+          test "$status" -eq 0 || { echo "tests/server.bx exited $status"; exit "$status"; }
+          summary=$(grep -E '^[0-9]+ checked, [0-9]+ broken, [0-9]+ skipped$' "$RUNNER_TEMP/server.txt" | tail -1)
+          test -n "$summary" || { echo "tests/server.bx printed no summary line"; exit 1; }
+          echo "$summary" | grep -qE ', 0 broken, 0 skipped$' || { echo "not clean: $summary — a skip on CI is a hole"; exit 1; }
+
+      - name: tests/browser.bx in the runner's Chrome, by real clicks and keys
+        run: |
+          set -o pipefail
+          google-chrome --version
+          burxt build tests/browser.bx -o "$RUNNER_TEMP/browser-test"
+          status=0
+          timeout 300 "$RUNNER_TEMP/browser-test" > "$RUNNER_TEMP/browser.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/browser.txt"
+          test "$status" -eq 0 || { echo "tests/browser.bx exited $status"; exit "$status"; }
+
+      - name: tests/browser.bx --prove-it (the control must fail every check)
+        run: |
+          set -o pipefail
+          status=0
+          timeout 300 "$RUNNER_TEMP/browser-test" --prove-it > "$RUNNER_TEMP/control.txt" 2>&1 || status=$?
+          tail -3 "$RUNNER_TEMP/control.txt"
+          test "$status" -eq 0
