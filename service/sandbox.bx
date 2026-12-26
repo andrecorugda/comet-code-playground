@@ -553,14 +553,28 @@ function provision(d: Declaration, scratch: String) -> Provisioned
 // `timeout` sits OUTSIDE whatever the backend does, because a sandbox that ignores its own limit still
 // has to die. Exit 124 is `timeout`'s way of saying it did the killing, which is why that code is read
 // as a deadline rather than as the program's answer.
-function run_docker(d: Declaration, reference: String, work: String, scratch: String) -> Outcome
-        allocates touches commands, files, input, clock {
+function run_docker(d: Declaration, reference: String, work: String, scratch: String, assets: String)
+        -> Outcome allocates touches commands, files, input, clock {
     let seconds: Int = seconds_for(d.timeout_ms);
     let memory: Int = d.vcpus * 2048;
     let slash: Int = string_rfind(scratch, "/");
     let name: String = "comet-run-" + substring(scratch, slash + 1, len(scratch) - slash - 1);
     let out_path: String = scratch + "/stdout";
     let err_path: String = scratch + "/stderr";
+    // A workspace's uploaded images, READ-ONLY at /work/assets, when the run has a workspace. A
+    // program can read the picture its visitor uploaded and cannot change or add one.
+    let mutable mount: String = "";
+    if len(assets) > 0 {
+        mount = " -v " + quoted(assets) + ":/work/assets:ro";
+    }
+    // **As the server's own uid, not as root**, which only removes power: everything the run writes
+    // into `/work` is then owned by the server and can be deleted after it, where a root-owned build
+    // product in a host directory outlived every cleanup comet v1 never wrote.
+    let who: Capture = os_capture_status("echo \"$(id -u):$(id -g)\"");
+    let mutable user: String = "";
+    if who.code == 0 && len(string_trim(who.output)) > 2 {
+        user = " --user " + quoted(string_trim(who.output));
+    }
 
     // **`timeout docker run` does not stop the container, and finding that out cost eleven minutes of
     // somebody's CPU.** The first version wrapped an attached `docker run` in `timeout`. A program that
@@ -580,8 +594,8 @@ function run_docker(d: Declaration, reference: String, work: String, scratch: St
         "docker run -d --name " + quoted(name) + " --network=none --read-only"
         + " --tmpfs /tmp:rw,exec,size=64m"
         + " --memory " + to_string(memory) + "m --cpus " + to_string(d.vcpus)
-        + " --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges"
-        + " -v " + quoted(work) + ":/work -w /work "
+        + " --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges" + user
+        + " -v " + quoted(work) + ":/work" + mount + " -w /work "
         + quoted(reference) + " " + joined(d.argv) + " >/dev/null 2>&1; "
         + "to=0; timeout " + to_string(seconds) + "s docker wait " + quoted(name)
         + " >/dev/null 2>&1 || to=1; "
@@ -720,9 +734,72 @@ function run_source(d: Declaration, reference: String, source: String) -> Outcom
                     timed_out: false, why: "cannot stage the source for this run" };
             }
             if which == "docker" {
-                return run_docker(d, reference, work, scratch);
+                return run_docker(d, reference, work, scratch, "");
             }
             return run_vercel(d, reference, work, scratch);
+        }
+    }
+}
+
+// ---- a run whose directory is cleaned up, with assets and build products ------------------------
+//
+// `run_source` above leaves its directory behind, which was harmless while nothing ran often. A public
+// playground runs thousands, so this is the shape the server uses: the run's directory is removed
+// afterwards, and anything the run was asked to produce is copied out first.
+//
+// `assets` is a host directory mounted read-only at /work/assets ("" for none). `collect` names a
+// directory under /work whose contents, plus any `*.css` the run wrote beside the source, are copied
+// into `into` before the directory goes ("" to collect nothing).
+class Staged { outcome: Outcome }
+
+//
+// `named`, when not "", is a file the container's name is written to before it starts, so another
+// process can `docker kill` it — which is how a visitor cancels a run.
+function run_staged(d: Declaration, reference: String, source: String, assets: String, collect: String,
+        into: String, named: String) -> Staged allocates touches commands, files, input, clock {
+    if !d.ok {
+        return Staged { outcome: Outcome { ok: false, stdout: "", stderr: "", exit: 0 - 1, ms: 0,
+            timed_out: false, why: d.why } };
+    }
+    let which: String = backend();
+    if which != "docker" {
+        // Vercel runs take the same steps through `run_source`; the server's own runs are local.
+        return Staged { outcome: Outcome { ok: false, stdout: "", stderr: "", exit: 0 - 1, ms: 0,
+            timed_out: false, why: "the sandbox is not running on this server (no Docker), so nothing"
+                + " ran" } };
+    }
+    match file_temp_directory("comet-run") {
+        None => {
+            return Staged { outcome: Outcome { ok: false, stdout: "", stderr: "", exit: 0 - 1, ms: 0,
+                timed_out: false, why: "cannot make a private directory for this run" } };
+        }
+        Some(scratch) => {
+            let work: String = scratch + "/work";
+            let made: Capture = os_capture_status("mkdir -p " + quoted(work + "/assets")
+                + " && chmod 0777 " + quoted(work));
+            let wrote: Int = file_write(work + "/" + d.file, source);
+            let mutable outcome: Outcome = Outcome { ok: false, stdout: "", stderr: "", exit: 0 - 1,
+                ms: 0, timed_out: false, why: "cannot stage the source for this run" };
+            if made.code == 0 && wrote >= 0 {
+                if len(named) > 0 {
+                    let slash: Int = string_rfind(scratch, "/");
+                    let noted: Int = file_write(named,
+                        "comet-run-" + substring(scratch, slash + 1, len(scratch) - slash - 1));
+                }
+                outcome = run_docker(d, reference, work, scratch, assets);
+            }
+            if len(collect) > 0 && len(into) > 0 {
+                let copied: Capture = os_capture_status("mkdir -p " + quoted(into)
+                    + " && if [ -d " + quoted(work + "/" + collect) + " ]; then cp -R "
+                    + quoted(work + "/" + collect) + "/. " + quoted(into) + "/; fi"
+                    + " && for f in " + quoted(work) + "/*.css; do [ -f \"$f\" ] && cp \"$f\" "
+                    + quoted(into) + "/showcase.css; done; true");
+            }
+            // `scratch` came from `file_temp_directory`, so it is a fresh directory under the
+            // temporary base with this process's pid in its name — never empty, never computed from
+            // anything a visitor sent.
+            let gone: Capture = os_capture_status("rm -rf " + quoted(scratch));
+            return Staged { outcome: outcome };
         }
     }
 }

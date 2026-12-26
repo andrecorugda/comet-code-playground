@@ -1,0 +1,1107 @@
+// comet's server, over a real socket: does every answer the contract names actually come back?
+//
+//     burxt build tests/server.bx -o /tmp/comet-server-test
+//     /tmp/comet-server-test                 # from the repository root
+//
+// It builds `service/comet.bx` itself into a private directory and starts THAT, so what is checked is
+// the source in the tree — never a `./comet` left over from an earlier edit. The server gets its own
+// port and its own data directory, and is stopped at the end whatever happened.
+//
+// **Every refusal is a plant, and every plant is verified present before its verdict is read.** A
+// suite asserting "the type error is reported at line 2, column 14" proves nothing if the program it
+// sent had no type error at line 2, column 14 — so each check first confirms the thing it planted is
+// where it says, and the security checks go one step further: they show the plant WOULD leak if the
+// guard were absent, by asking the compiler directly, so a guard that was never load-bearing cannot
+// pass for one.
+//
+// Sandbox runs (Burxt in Docker, star built to wasm) need Docker and provisioned images. Without them
+// those checks are reported as SKIPPED, counted separately, and never as passes.
+use "std/files.bx";
+use "std/string.bx";
+use "std/json.bx";
+use "std/os.bx";
+use "std/http.bx";
+use "std/net.bx";
+use "std/hash.bx";
+use "std/time.bx";
+use "std/encoding.bx";
+use "../service/sandbox.bx";
+
+class Tally { ran: Int, broken: Int, skipped: Int }
+
+function check(mutable tally: Tally, ok: Bool, name: String, detail: String) -> Int {
+    tally.ran += 1;
+    if ok {
+        print("  ok    " + name);
+        return 0;
+    }
+    tally.broken += 1;
+    print("  FAIL  " + name);
+    print("        " + detail);
+    return 1;
+}
+
+function skip(mutable tally: Tally, name: String, why: String) -> Int {
+    tally.skipped += 1;
+    print("  SKIP  " + name + " — " + why);
+    return 0;
+}
+
+pure function contains(haystack: String, needle: String) -> Bool {
+    return string_find(haystack, needle) >= 0;
+}
+
+pure function clip(text: String) -> String allocates {
+    if len(text) > 400 {
+        return substring(text, 0, 400) + "…";
+    }
+    return text;
+}
+
+// ---- talking to the server ------------------------------------------------------------------------
+
+class Reply { status: Int, body: String, headers: [HttpHeader] }
+
+function ask(port: Int, method: String, path: String, kind: String, body: String, ip: String) -> Reply
+        touches network, input {
+    let mutable extra: [HttpHeader] = [];
+    if len(kind) > 0 {
+        let a: Int = push(extra, HttpHeader { name: "Content-Type", value: kind });
+    }
+    if len(ip) > 0 {
+        let b: Int = push(extra, HttpHeader { name: "X-Forwarded-For", value: ip });
+    }
+    match http_send_request(127, 0, 0, 1, port, "127.0.0.1", method, path, extra, body) {
+        Ok(r) => { return Reply { status: r.status, body: r.body, headers: r.headers }; }
+        Error(why) => {
+            let mutable none: [HttpHeader] = [];
+            return Reply { status: 0, body: why, headers: none };
+        }
+    }
+}
+
+function get(port: Int, path: String) -> Reply touches network, input {
+    return ask(port, "GET", path, "", "", "");
+}
+
+function post(port: Int, path: String, body: String, ip: String) -> Reply touches network, input {
+    return ask(port, "POST", path, "application/json", body, ip);
+}
+
+pure function header_of(r: Reply, name: String) -> String {
+    let mutable i: Int = 0;
+    while i < len(r.headers) {
+        if string_equals_ignore_case(r.headers[i].name, name) {
+            return r.headers[i].value;
+        }
+        i += 1;
+    }
+    return "";
+}
+
+// A non-200 must carry `{"error": "<sentence>"}` — never a blank body.
+function is_error_body(r: Reply) -> Bool {
+    match json_parse(r.body) {
+        Ok(v) => { return len(text_of(field_of(v, "error"))) > 10; }
+        Error(bad) => { return false; }
+    }
+}
+
+function parsed(text: String) -> Json {
+    match json_parse(text) {
+        Ok(v) => { return v; }
+        Error(bad) => { return Json.Null; }
+    }
+}
+
+function list_of(v: Json) -> [Json] {
+    let mutable none: [Json] = [];
+    match v {
+        List(items) => { return items; }
+        Null => { return none; }
+        Truth(b) => { return none; }
+        Number(n) => { return none; }
+        Text(s) => { return none; }
+        Object(f) => { return none; }
+    }
+}
+
+function truth_of(v: Json) -> Bool {
+    match v {
+        Truth(b) => { return b; }
+        Null => { return false; }
+        Number(n) => { return false; }
+        Text(s) => { return false; }
+        List(items) => { return false; }
+        Object(f) => { return false; }
+    }
+}
+
+pure function is_null(v: Json) -> Bool {
+    match v {
+        Null => { return true; }
+        Truth(b) => { return false; }
+        Number(n) => { return false; }
+        Text(s) => { return false; }
+        List(items) => { return false; }
+        Object(f) => { return false; }
+    }
+}
+
+// The first diagnostic of a CheckResult or Run body, or Null.
+function first_diag(body: String) -> Json {
+    let ds: [Json] = list_of(field_of(parsed(body), "diagnostics"));
+    if len(ds) == 0 {
+        return Json.Null;
+    }
+    return ds[0];
+}
+
+function diag_count(body: String) -> Int {
+    return len(list_of(field_of(parsed(body), "diagnostics")));
+}
+
+pure function diag_text(d: Json) -> String allocates {
+    return json_render(d);
+}
+
+// Line and column (1-based) of byte `at` in `text` — counted independently of the server, so the
+// plant's position is known before the server's answer is read.
+class Place { line: Int, column: Int }
+
+pure function place_of(text: String, at: Int) -> Place {
+    let mutable line: Int = 1;
+    let mutable column: Int = 1;
+    let mutable i: Int = 0;
+    while i < at {
+        if byte_at(text, i) == 10 {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+        i += 1;
+    }
+    return Place { line: line, column: column };
+}
+
+function json_string(text: String) -> String {
+    return "\"" + json_escape(text) + "\"";
+}
+
+function check_body(lang: String, source: String, extra: String) -> String {
+    return "\{\"lang\":" + json_string(lang) + ",\"source\":" + json_string(source) + extra + "\}";
+}
+
+function run_id_of(body: String) -> String {
+    return text_of(field_of(parsed(body), "run"));
+}
+
+// Polls a run until it is done or `seconds` pass. Answers the last body.
+function await_run(port: Int, id: String, seconds: Int) -> String touches network, input, commands, files, clock {
+    let mutable body: String = "";
+    let mutable polls: Int = 0;
+    while polls < seconds * 4 {
+        let r: Reply = get(port, "/api/run/" + id);
+        body = r.body;
+        if truth_of(field_of(parsed(body), "done")) {
+            return body;
+        }
+        let slept: Bool = os_sleep(250);
+        polls += 1;
+    }
+    return body;
+}
+
+// A request written by hand, for what the client above cannot send: a raw `..` path, or a head that
+// announces a body and never sends it.
+function raw(port: Int, text: String) -> String touches network, input {
+    match net_connect_ipv4(127, 0, 0, 1, port) {
+        None => { return ""; }
+        Some(fd) => {
+            let mutable out: String = "";
+            match net_write(fd, text) {
+                None => { }
+                Some(n) => {
+                    let mutable reading: Bool = true;
+                    while reading {
+                        match net_read(fd, 65536) {
+                            None => { reading = false; }
+                            Some(chunk) => {
+                                if len(chunk) == 0 { reading = false; } else { out = out + chunk; }
+                            }
+                        }
+                    }
+                }
+            }
+            let shut: Bool = net_close(fd);
+            return out;
+        }
+    }
+}
+
+pure function status_of_raw(text: String) -> Int {
+    let words: [String] = string_split_space(substring(text, 0, string_find(text + "\r\n", "\r\n")));
+    if len(words) < 2 {
+        return 0;
+    }
+    return string_to_int(words[1], 0);
+}
+
+function workers_rss_kb(master: String) -> Int touches commands, files, input {
+    let listed: Capture = os_capture_status("ps -o rss= --ppid " + master + " | awk '\{s+=$1\} END \{print s+0\}'");
+    return string_to_int(string_trim(listed.output), 0);
+}
+
+// ---- talking to the MCP endpoint ------------------------------------------------------------------
+
+function mcp_post(port: Int, ws: String, body: String, ip: String, proto: String) -> Reply
+        touches network, input {
+    let mutable extra: [HttpHeader] = [];
+    let a: Int = push(extra, HttpHeader { name: "Content-Type", value: "application/json" });
+    let b: Int = push(extra, HttpHeader { name: "Accept", value: "application/json, text/event-stream" });
+    if len(ip) > 0 {
+        let c: Int = push(extra, HttpHeader { name: "X-Forwarded-For", value: ip });
+    }
+    if len(proto) > 0 {
+        let d: Int = push(extra, HttpHeader { name: "X-Forwarded-Proto", value: proto });
+    }
+    match http_send_request(127, 0, 0, 1, port, "127.0.0.1", "POST", "/mcp/" + ws, extra, body) {
+        Ok(r) => { return Reply { status: r.status, body: r.body, headers: r.headers }; }
+        Error(why) => {
+            let mutable none: [HttpHeader] = [];
+            return Reply { status: 0, body: why, headers: none };
+        }
+    }
+}
+
+function mcp_tool(port: Int, ws: String, tool: String, args: String, ip: String) -> Reply touches network, input {
+    return mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":\{\"name\":"
+        + json_string(tool) + ",\"arguments\":" + args + "\}\}", ip, "");
+}
+
+function code_args(lang: String, source: String) -> String {
+    return "\{\"language\":" + json_string(lang) + ",\"source\":" + json_string(source) + "\}";
+}
+
+// The text of a tools/call result, and whether it is flagged as an error.
+function mcp_text(r: Reply) -> String {
+    let content: [Json] = list_of(field_of(field_of(parsed(r.body), "result"), "content"));
+    if len(content) == 0 {
+        return "";
+    }
+    return text_of(field_of(content[0], "text"));
+}
+
+function mcp_is_error(r: Reply) -> Bool {
+    return truth_of(field_of(field_of(parsed(r.body), "result"), "isError"));
+}
+
+function mcp_error_code(r: Reply) -> Int {
+    return int_of(field_of(field_of(parsed(r.body), "error"), "code"), 0);
+}
+
+// Every example in a guide, by its fence: ```burxt / ```bmx / ```sbmx must check clean, and the same
+// with `-refused` must be refused. A fence of N backticks closes only at a line of exactly N, so a BMX
+// example that itself holds a ``` block is read whole.
+class Fenced { lang: String, must_pass: Bool, source: String, line: Int }
+
+pure function fence_width(line: String) -> Int {
+    let mutable n: Int = 0;
+    while n < len(line) && byte_at(line, n) == 96 {
+        n += 1;
+    }
+    return n;
+}
+
+function fenced_blocks(text: String) -> [Fenced] {
+    let mutable out: [Fenced] = [];
+    let lines: [String] = string_lines(text);
+    let mutable i: Int = 0;
+    while i < len(lines) {
+        let width: Int = fence_width(lines[i]);
+        if width >= 3 {
+            let tag: String = string_trim(substring(lines[i], width, len(lines[i]) - width));
+            let closer: String = string_repeat("`", width);
+            let opened: Int = i;
+            let mutable body: String = "";
+            i += 1;
+            while i < len(lines) && string_trim(lines[i]) != closer {
+                body = body + lines[i] + "\n";
+                i += 1;
+            }
+            let mutable lang: String = "";
+            if tag == "burxt" || tag == "burxt-refused" { lang = "burxt"; }
+            if tag == "bmx" || tag == "bmx-refused" { lang = "bmx"; }
+            if tag == "sbmx" || tag == "sbmx-refused" { lang = "star"; }
+            if len(lang) > 0 {
+                let added: Int = push(out, Fenced { lang: lang, must_pass: !string_ends_with(tag, "-refused"),
+                    source: body, line: opened + 1 });
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// An independent count of the opening fences, so the extractor cannot pass by finding nothing.
+function fence_count(text: String) -> Int {
+    let lines: [String] = string_lines(text);
+    let mutable n: Int = 0;
+    let mutable i: Int = 0;
+    while i < len(lines) {
+        let t: String = lines[i];
+        if t == "```burxt" || t == "```burxt-refused" || t == "```bmx" || t == "```bmx-refused"
+            || t == "````bmx" || t == "```sbmx" || t == "```sbmx-refused" {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+function read_or_empty_log(path: String) -> String touches files {
+    match file_read_maybe(path) {
+        Some(t) => { return t; }
+        None => { return "(no log)"; }
+    }
+}
+
+// ---- setup ----------------------------------------------------------------------------------------
+
+let mutable tally: Tally = Tally { ran: 0, broken: 0, skipped: 0 };
+
+let mutable scratch: String = "";
+match file_temp_directory("comet-server-test") {
+    None => {
+        print_error("cannot make a temporary directory");
+        exit(2);
+    }
+    Some(dir) => { scratch = dir; }
+}
+let data: String = scratch + "/data";
+let binary: String = scratch + "/comet";
+
+print("building service/comet.bx");
+let built: Capture = os_capture_status("burxt build service/comet.bx -o " + quoted(binary) + " 2>&1");
+if built.code != 0 {
+    print_error(built.output + built.errors);
+    exit(2);
+}
+
+let docker_up: Bool = os_capture_status("docker info >/dev/null 2>&1").code == 0;
+if docker_up {
+    print("docker answers: provisioning into the test's data directory (cached images make this quick)");
+    let provisioned_now: Capture = os_capture_status(quoted(binary) + " --provision --data " + quoted(data)
+        + " 2>&1");
+    print(string_trim(provisioned_now.output));
+} else {
+    print("docker does not answer: sandbox runs will be SKIPPED");
+}
+
+let mutable port: Int = 0;
+match net_listen_any_port(1) {
+    Some(fd) => {
+        match net_port_of(fd) {
+            Some(p) => { port = p; }
+            None => { port = 0; }
+        }
+        let shut: Bool = net_close(fd);
+    }
+    None => { port = 0; }
+}
+if port == 0 {
+    print_error("no free port");
+    exit(2);
+}
+
+let started: Capture = os_capture_status(quoted(binary) + " --port " + to_string(port)
+    + " --workers 6 --data " + quoted(data) + " >" + quoted(scratch + "/server.log") + " 2>&1 & echo $!");
+let master: String = string_trim(started.output);
+
+let mutable up: Bool = false;
+let mutable tries: Int = 0;
+while tries < 50 && !up {
+    up = get(port, "/").status == 200;
+    if !up {
+        let slept: Bool = os_sleep(100);
+    }
+    tries += 1;
+}
+let x_up: Int = check(tally, up, "the server answers on port " + to_string(port),
+    "it never answered: " + read_or_empty_log(scratch + "/server.log"));
+
+
+if up {
+    print("");
+    print("static files");
+    let index: Reply = get(port, "/");
+    let x1: Int = check(tally, index.status == 200 && contains(header_of(index, "content-type"), "text/html")
+        && contains(index.body, "<"), "GET / is the page, as text/html",
+        to_string(index.status) + " " + header_of(index, "content-type"));
+    if file_is_file("web/playground.wasm") {
+        let wasm: Reply = get(port, "/playground.wasm");
+        let mutable size_ok: Bool = false;
+        match file_size("web/playground.wasm") {
+            Some(n) => { size_ok = n == len(wasm.body); }
+            None => { size_ok = false; }
+        }
+        let x2: Int = check(tally, wasm.status == 200 && header_of(wasm, "content-type") == "application/wasm"
+            && size_ok && substring(wasm.body, 1, 3) == "asm",
+            "a .wasm is served as application/wasm, byte for byte",
+            to_string(wasm.status) + " " + header_of(wasm, "content-type") + " " + to_string(len(wasm.body)));
+    }
+    // The client normalises nothing, so this path reaches the server exactly as written.
+    let climb: String = raw(port, "GET /../service/comet.bx HTTP/1.1\r\nHost: x\r\n\r\n");
+    let climb_encoded: String = raw(port, "GET /%2e%2e/service/comet.bx HTTP/1.1\r\nHost: x\r\n\r\n");
+    let x3: Int = check(tally, status_of_raw(climb) == 403 && status_of_raw(climb_encoded) == 403
+        && !contains(climb, "pre-forked") && !contains(climb_encoded, "pre-forked"),
+        "`..` in a path, raw or percent-encoded, is refused and serves nothing outside web/",
+        clip(climb) + " | " + clip(climb_encoded));
+    let missing: Reply = get(port, "/no-such-file.js");
+    let x4: Int = check(tally, missing.status == 404 && is_error_body(missing),
+        "a missing file is 404 with a JSON error, never a blank body", clip(missing.body));
+    let options: Reply = ask(port, "OPTIONS", "/api/check", "", "", "");
+    let x5: Int = check(tally, options.status == 204 && contains(header_of(options, "access-control-allow-methods"), "PUT"),
+        "OPTIONS answers the preflight", to_string(options.status));
+
+    print("");
+    print("workspaces");
+    let made: Reply = post(port, "/api/workspace", "", "");
+    let ws: String = text_of(field_of(parsed(made.body), "id"));
+    let x6: Int = check(tally, made.status == 200 && len(ws) == 12
+        && header_of(made, "access-control-allow-origin") == "*",
+        "POST /api/workspace makes a 12-character id, with CORS open", clip(made.body));
+    let fresh: Reply = get(port, "/api/workspace/" + ws);
+    let x7: Int = check(tally, fresh.status == 200 && contains(fresh.body, "\"assets\":[]")
+        && contains(fresh.body, "\"events\":0"), "a new workspace has no assets and no events", clip(fresh.body));
+    let nowhere: Reply = get(port, "/api/workspace/zzzzzzzzzzzz");
+    let x8: Int = check(tally, nowhere.status == 404 && is_error_body(nowhere),
+        "an unknown workspace is 404 with a sentence", clip(nowhere.body));
+
+    print("");
+    print("checks: burxt");
+    // PLANT: a String where an Int is declared, on line 2, starting at the opening quote.
+    let typed: String = "print(\"before\");\nlet x: Int = \"hi\";\nprint(to_string(x));\n";
+    let planted: Place = place_of(typed, string_find(typed, "\"hi\""));
+    let x9a: Int = check(tally, planted.line == 2 && planted.column == 14,
+        "plant: the type error really is at 2:14", to_string(planted.line) + ":" + to_string(planted.column));
+    let typed_reply: Reply = post(port, "/api/check", check_body("burxt", typed, ",\"workspace\":" + json_string(ws)), "10.0.0.1");
+    let d1: Json = first_diag(typed_reply.body);
+    let x9: Int = check(tally, typed_reply.status == 200 && !truth_of(field_of(parsed(typed_reply.body), "ok"))
+        && int_of(field_of(d1, "line"), 0) == 2 && int_of(field_of(d1, "column"), 0) == 14
+        && int_of(field_of(d1, "endColumn"), 0) == 18 && text_of(field_of(d1, "severity")) == "error"
+        && contains(text_of(field_of(d1, "message")), "type mismatch"),
+        "a type error comes back at its line and column (2:14–18)", clip(typed_reply.body));
+    let clean: Reply = post(port, "/api/check", check_body("burxt", "use \"std/string.bx\";\nprint(string_trim(\" ok \"));\n", ""), "10.0.0.1");
+    let x10: Int = check(tally, clean.status == 200 && truth_of(field_of(parsed(clean.body), "ok"))
+        && diag_count(clean.body) == 0 && int_of(field_of(parsed(clean.body), "ms"), 0 - 1) >= 0,
+        "a correct program that imports std/ checks clean", clip(clean.body));
+
+    // PLANT: a file only this test knows, holding a line the compiler would quote back if it read it.
+    let canary_path: String = scratch + "/canary.bx";
+    let canary_written: Int = file_write(canary_path, "CANARY-7f3a: secret\n");
+    let leak_source: String = "use \"" + canary_path + "\";\nprint(\"x\");\n";
+    // Remove the guard and see: the compiler, asked directly, DOES read the file and report on it.
+    let direct_dir: String = scratch + "/direct";
+    let mk: Bool = file_make_directory(direct_dir);
+    let wrote_direct: Int = file_write(direct_dir + "/main.bx", leak_source);
+    let direct: Capture = os_capture_status("cd " + quoted(direct_dir) + " && burxt check main.bx --json 2>&1");
+    let x11a: Int = check(tally, contains(direct.output + direct.errors, canary_path),
+        "plant: without the allowlist the compiler reads the planted file (a guard here is load-bearing)",
+        clip(direct.output + direct.errors));
+    let leak: Reply = post(port, "/api/check", check_body("burxt", leak_source, ""), "10.0.0.1");
+    let d2: Json = first_diag(leak.body);
+    let x11: Int = check(tally, leak.status == 200 && int_of(field_of(d2, "line"), 0) == 1
+        && contains(text_of(field_of(d2, "message")), "not read") && !contains(leak.body, "CANARY")
+        && !contains(leak.body, "\"file\""),
+        "a `use` outside std/ is refused on its line, and the file is never read", clip(leak.body));
+    let passwd: Reply = post(port, "/api/check", check_body("burxt", "use \"/etc/passwd\";\nprint(1);\n", ""), "10.0.0.1");
+    let x12: Int = check(tally, contains(passwd.body, "not read") && !contains(passwd.body, "root:")
+        && !contains(passwd.body, "expected `=`"),
+        "`use \"/etc/passwd\"` is refused without reading it", clip(passwd.body));
+    // A no-break space before `use`: Rust's `trim` strips it, so the compiler sees an import.
+    let nbsp: Reply = post(port, "/api/check", check_body("burxt", from_bytes([194, 160]) + "use \"" + canary_path + "\";\nprint(1);\n", ""), "10.0.0.1");
+    let climbing: Reply = post(port, "/api/check", check_body("burxt", "use \"std/../../../" + canary_path + "\";\nprint(1);\n", ""), "10.0.0.1");
+    let x13: Int = check(tally, contains(nbsp.body, "not read") && !contains(nbsp.body, "CANARY")
+        && contains(climbing.body, "not read") && !contains(climbing.body, "CANARY"),
+        "an import hidden behind a Unicode space, or climbing out of std/, is refused too",
+        clip(nbsp.body) + " | " + clip(climbing.body));
+    let big: String = string_repeat("// padding padding padding padding padding padding padding pad\n", 1100);
+    let x14a: Int = check(tally, len(big) > 65536, "plant: the oversized source is over 64 KiB", to_string(len(big)));
+    let oversized: Reply = post(port, "/api/check", check_body("burxt", big, ""), "10.0.0.1");
+    let x14: Int = check(tally, oversized.status == 413 && is_error_body(oversized),
+        "a source over 64 KiB is 413", to_string(oversized.status) + " " + clip(oversized.body));
+
+    print("");
+    print("checks: bmx");
+    // PLANT: `**` opened on line 3 and never closed.
+    let unclosed: String = "# Receipt\n\nThank you, **unclosed\n";
+    let bmx_planted: Place = place_of(unclosed, string_find(unclosed, "**"));
+    let x15a: Int = check(tally, bmx_planted.line == 3 && bmx_planted.column == 12,
+        "plant: the unclosed `**` really is at 3:12", to_string(bmx_planted.line) + ":" + to_string(bmx_planted.column));
+    let bmx_reply: Reply = post(port, "/api/check", check_body("bmx", unclosed, ""), "10.0.0.1");
+    let d3: Json = first_diag(bmx_reply.body);
+    let x15: Int = check(tally, bmx_reply.status == 200 && contains(text_of(field_of(d3, "message")), "BMX-E002")
+        && int_of(field_of(d3, "line"), 0) == 3 && int_of(field_of(d3, "column"), 0) == 12,
+        "an unclosed `**` is BMX-E002 at its line and column", clip(bmx_reply.body));
+    let slots: String = "# Hello \{\{ name \}\}\n\nYour total is \{\{ total \}\}.\n";
+    let slot_at: Place = place_of(slots, string_find(slots, "total \}\}"));
+    let unbound: Reply = post(port, "/api/check", check_body("bmx", slots, ",\"bindings\":\"\{\\\"name\\\":\\\"Ada\\\"\}\""), "10.0.0.1");
+    let d4: Json = first_diag(unbound.body);
+    let x16: Int = check(tally, diag_count(unbound.body) == 1 && contains(text_of(field_of(d4, "message")), "BMX-R002")
+        && contains(text_of(field_of(d4, "message")), "total")
+        && int_of(field_of(d4, "line"), 0) == slot_at.line && int_of(field_of(d4, "column"), 0) == slot_at.column,
+        "with values, a slot that has none is BMX-R002 at the slot (" + to_string(slot_at.line) + ":"
+            + to_string(slot_at.column) + ")", clip(unbound.body));
+    let bound: Reply = post(port, "/api/check", check_body("bmx", slots, ",\"bindings\":\"\{\\\"name\\\":\\\"Ada\\\",\\\"total\\\":3\}\""), "10.0.0.1");
+    let x17: Int = check(tally, truth_of(field_of(parsed(bound.body), "ok")) && diag_count(bound.body) == 0,
+        "with every slot bound, the same document checks clean", clip(bound.body));
+
+    print("");
+    print("checks: star");
+    let star_typo: String = ":props: amount: Int\n:!props:\n\nTotal: \{\{ to_string(amonut) \}\}\n";
+    let typo_at: Place = place_of(star_typo, string_find(star_typo, "amonut"));
+    let star_reply: Reply = post(port, "/api/check", check_body("star", star_typo, ""), "10.0.0.1");
+    let d5: Json = first_diag(star_reply.body);
+    let x18: Int = check(tally, contains(text_of(field_of(d5, "message")), "amonut")
+        && int_of(field_of(d5, "line"), 0) == typo_at.line && int_of(field_of(d5, "column"), 0) == typo_at.column,
+        "a typo in a star slot is the compiler's error, placed back on the .sbmx ("
+            + to_string(typo_at.line) + ":" + to_string(typo_at.column) + ")", clip(star_reply.body));
+    let star_block: Reply = post(port, "/api/check", check_body("star", ":props: n: Int\n:!props:\n\n:bogus:\nx\n:!bogus:\n", ""), "10.0.0.1");
+    let d6: Json = first_diag(star_block.body);
+    let x19: Int = check(tally, contains(text_of(field_of(d6, "message")), "STAR-E001")
+        && int_of(field_of(d6, "line"), 0) == 4 && int_of(field_of(d6, "column"), 0) == 1,
+        "an undeclared block is STAR-E001 at 4:1", clip(star_block.body));
+    let star_import: Reply = post(port, "/api/check", check_body("star", "===bx\nuse \"" + canary_path + "\";\nclass Model \{ n: Int \}\nenum Msg \{ Up \}\npure function update(msg: Msg, m: Model) -> Model \{ return m; \}\n===\n\n:props: model: Model\n:!props:\n\nx\n", ""), "10.0.0.1");
+    let x20: Int = check(tally, contains(star_import.body, "not read") && !contains(star_import.body, "CANARY"),
+        "a star `===bx` import outside std/ is refused before the compiler sees it", clip(star_import.body));
+
+    print("");
+    print("the live feed");
+    let feed: Reply = get(port, "/api/workspace/" + ws + "/events?after=0");
+    let events: [Json] = list_of(field_of(parsed(feed.body), "events"));
+    let mutable first_kind: String = "";
+    let mutable first_by: String = "";
+    if len(events) > 0 {
+        first_kind = text_of(field_of(events[0], "kind"));
+        first_by = text_of(field_of(events[0], "by"));
+    }
+    let x21: Int = check(tally, len(events) == 1 && first_kind == "check" && first_by == "page"
+        && int_of(field_of(parsed(feed.body), "next"), 0) == 1
+        && contains(feed.body, "type mismatch") && contains(feed.body, "\"at\":\"20"),
+        "a check made with a workspace is one Event, carrying its result", clip(feed.body));
+    let after: Reply = get(port, "/api/workspace/" + ws + "/events?after=1");
+    let x22: Int = check(tally, contains(after.body, "\"events\":[]") && contains(after.body, "\"next\":1"),
+        "?after=1 returns nothing new and keeps `next` at 1", clip(after.body));
+
+    print("");
+    print("assets");
+    // A real 1x1 PNG, bytes 0x00 and 0xff included, so a text-only path would corrupt it.
+    let png_bytes: [Int] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+        8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255, 255, 63, 0, 5,
+        254, 2, 254, 167, 53, 129, 132, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    let png: String = from_bytes(png_bytes);
+    let put: Reply = ask(port, "PUT", "/api/workspace/" + ws + "/assets/logo.png", "image/png", png, "10.0.0.2");
+    let x23: Int = check(tally, put.status == 200 && contains(put.body, "\"url\":\"/w/" + ws + "/assets/logo.png\"")
+        && contains(put.body, "\"bytes\":" + to_string(len(png))), "PUT stores an image and answers the Asset",
+        clip(put.body));
+    let fetched: Reply = get(port, "/w/" + ws + "/assets/logo.png");
+    let x24: Int = check(tally, fetched.status == 200 && header_of(fetched, "content-type") == "image/png"
+        && hash_hex(sha256_text(fetched.body)) == hash_hex(sha256_text(png)),
+        "GET /w/<id>/assets/logo.png returns the same bytes as image/png", to_string(fetched.status) + " "
+            + to_string(len(fetched.body)));
+    let svg: Reply = ask(port, "PUT", "/api/workspace/" + ws + "/assets/pic.svg", "image/svg+xml",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>", "10.0.0.2");
+    let svg_get: Reply = get(port, "/w/" + ws + "/assets/pic.svg");
+    let x25: Int = check(tally, svg.status == 200 && header_of(svg_get, "content-security-policy") == "sandbox",
+        "an SVG is served with `content-security-policy: sandbox`", header_of(svg_get, "content-security-policy"));
+    // PLANT: 3 MiB, over the 2 MiB asset limit and under the 4 MiB body limit.
+    let three: String = string_repeat("x", 3145728);
+    let x26a: Int = check(tally, len(three) == 3145728, "plant: the upload really is 3 MiB", to_string(len(three)));
+    let too_big: Reply = ask(port, "PUT", "/api/workspace/" + ws + "/assets/big.png", "image/png", three, "10.0.0.2");
+    let x26: Int = check(tally, too_big.status == 413 && is_error_body(too_big) && contains(too_big.body, "2 MiB"),
+        "a 3 MiB upload is 413", to_string(too_big.status) + " " + clip(too_big.body));
+    let after_big: Reply = get(port, "/api/workspace/" + ws);
+    let x27: Int = check(tally, !contains(after_big.body, "big.png"), "…and nothing of it was kept", clip(after_big.body));
+    let bad_name: Reply = ask(port, "PUT", "/api/workspace/" + ws + "/assets/Logo%20Big.png", "image/png", png, "10.0.0.2");
+    let climbing_name: Reply = ask(port, "PUT", "/api/workspace/" + ws + "/assets/..%2f..%2fx.png", "image/png", png, "10.0.0.2");
+    let bad_type: Reply = ask(port, "PUT", "/api/workspace/" + ws + "/assets/a.png", "text/html", png, "10.0.0.2");
+    let x28: Int = check(tally, bad_name.status == 400 && climbing_name.status == 404 && bad_type.status == 415
+        && !file_is_file(data + "/workspaces/x.png") && !file_is_file(data + "/x.png"),
+        "a name outside [a-z0-9._-] is 400, a `../` name reaches no file (404), a non-image type is 415",
+        to_string(bad_name.status) + " " + to_string(climbing_name.status) + " " + to_string(bad_type.status));
+    // A body larger than 4 MiB is refused from its header: the head announces 5 MiB and sends none.
+    let huge: String = raw(port, "PUT /api/workspace/" + ws + "/assets/h.png HTTP/1.1\r\nHost: x\r\n"
+        + "Content-Type: image/png\r\nContent-Length: 5242880\r\n\r\n");
+    let x29: Int = check(tally, status_of_raw(huge) == 413 && contains(huge, "4 MiB"),
+        "a body over 4 MiB is 413 before any of it is read", clip(huge));
+    let listed: Reply = get(port, "/api/workspace/" + ws);
+    let x30: Int = check(tally, contains(listed.body, "logo.png") && contains(listed.body, "pic.svg")
+        && contains(listed.body, "\"type\":\"image/svg+xml\""), "the workspace lists its assets", clip(listed.body));
+    let deleted: Reply = ask(port, "DELETE", "/api/workspace/" + ws + "/assets/pic.svg", "", "", "10.0.0.2");
+    let gone_svg: Reply = get(port, "/w/" + ws + "/assets/pic.svg");
+    let x31: Int = check(tally, deleted.status == 200 && contains(deleted.body, "\"deleted\":\"pic.svg\"")
+        && gone_svg.status == 404, "DELETE removes an asset", clip(deleted.body));
+
+    print("");
+    print("runs: bmx");
+    let bmx_run: Reply = post(port, "/api/run", check_body("bmx", "# Hi \{\{ name \}\}\n\n[the logo](logo.png)\n",
+        ",\"bindings\":\"\{\\\"name\\\":\\\"<Ada>\\\"\}\",\"workspace\":" + json_string(ws)), "10.0.0.3");
+    let bmx_id: String = run_id_of(bmx_run.body);
+    let bmx_result: Reply = get(port, "/api/run/" + bmx_id);
+    let bmx_html: String = text_of(field_of(parsed(bmx_result.body), "html"));
+    let x32: Int = check(tally, bmx_run.status == 200 && len(bmx_id) > 0
+        && truth_of(field_of(parsed(bmx_result.body), "done")) && contains(bmx_html, "Hi &lt;Ada&gt;")
+        && contains(bmx_html, "href=\"/w/" + ws + "/assets/logo.png\""),
+        "a BMX run is done at once: escaped, with a bare asset name pointed at the workspace", clip(bmx_result.body));
+    let bad_bmx: Reply = post(port, "/api/run", check_body("bmx", unclosed, ""), "10.0.0.3");
+    let bad_result: Reply = get(port, "/api/run/" + run_id_of(bad_bmx.body));
+    let x33: Int = check(tally, contains(bad_result.body, "BMX-E002") && int_of(field_of(first_diag(bad_result.body), "line"), 0) == 3,
+        "a failed BMX run carries the diagnostic, so the editor is still marked", clip(bad_result.body));
+    let run_feed: Reply = get(port, "/api/workspace/" + ws + "/events?after=1");
+    let x34: Int = check(tally, contains(run_feed.body, "\"kind\":\"run\"") && contains(run_feed.body, "Hi &lt;Ada&gt;"),
+        "the run is in the workspace's feed with its result", clip(run_feed.body));
+    let no_run: Reply = get(port, "/api/run/aaaaaaaaaaaaaaaa");
+    let x35: Int = check(tally, no_run.status == 404 && is_error_body(no_run), "an unknown run is 404", clip(no_run.body));
+
+    print("");
+    print("limits");
+    // 20 runs a minute from one address; the 21st is refused. BMX runs, so no sandbox is involved and
+    // the limit is the only thing that can refuse.
+    let mutable accepted: Int = 0;
+    let mutable r: Int = 0;
+    while r < 20 {
+        let one: Reply = post(port, "/api/run", check_body("bmx", "# ok\n", ""), "10.9.9.9");
+        if one.status == 200 {
+            accepted += 1;
+        }
+        r += 1;
+    }
+    let x36a: Int = check(tally, accepted == 20, "plant: 20 runs inside a minute were all accepted", to_string(accepted));
+    let twenty_first: Reply = post(port, "/api/run", check_body("bmx", "# ok\n", ""), "10.9.9.9");
+    let x36: Int = check(tally, twenty_first.status == 429 && is_error_body(twenty_first)
+        && string_to_int(header_of(twenty_first, "retry-after"), 0) > 0,
+        "the 21st run inside a minute is 429, with Retry-After", to_string(twenty_first.status) + " " + clip(twenty_first.body));
+    let other: Reply = post(port, "/api/run", check_body("bmx", "# ok\n", ""), "10.9.9.10");
+    let x37: Int = check(tally, other.status == 200, "…and another address is unaffected", to_string(other.status));
+    let mutable checks_ok: Int = 0;
+    let mutable c: Int = 0;
+    while c < 120 {
+        let one: Reply = post(port, "/api/check", check_body("bmx", "# ok\n", ""), "10.8.8.8");
+        if one.status == 200 {
+            checks_ok += 1;
+        }
+        c += 1;
+    }
+    let check_121: Reply = post(port, "/api/check", check_body("bmx", "# ok\n", ""), "10.8.8.8");
+    let x38: Int = check(tally, checks_ok == 120 && check_121.status == 429,
+        "120 checks a minute are answered and the 121st is 429", to_string(checks_ok) + " then "
+            + to_string(check_121.status));
+    let mutable uploads_ok: Int = 0;
+    let mutable u: Int = 0;
+    while u < 30 {
+        let one: Reply = ask(port, "PUT", "/api/workspace/" + ws + "/assets/again.png", "image/png", png, "10.7.7.7");
+        if one.status == 200 {
+            uploads_ok += 1;
+        }
+        u += 1;
+    }
+    let upload_31: Reply = ask(port, "PUT", "/api/workspace/" + ws + "/assets/again.png", "image/png", png, "10.7.7.7");
+    let x39: Int = check(tally, uploads_ok == 30 && upload_31.status == 429,
+        "30 uploads an hour are accepted and the 31st is 429", to_string(uploads_ok) + " then "
+            + to_string(upload_31.status));
+    // A client that is not the local proxy cannot pick its own address: x-forwarded-for is believed only
+    // from 127.0.0.1, which is checked by sending it from the loopback (believed, above) — the other half
+    // needs a second interface and is stated rather than faked.
+
+    // Every sandbox slot held from outside (`flock(1)` takes the same lock the server does), then a
+    // sandbox run must be refused 503 rather than queued without bound.
+    let holders: Capture = os_capture_status("for i in 0 1 2 3; do flock -n -o " + quoted(data) + "/slots/$i sleep 30"
+        + " >/dev/null 2>&1 & done; sleep 0.5; echo ok");
+    let probe: Capture = os_capture_status("flock -n " + quoted(data) + "/slots/3 true");
+    let x40a: Int = check(tally, probe.code != 0, "plant: all four sandbox slots really are held", "slot 3 was free");
+    let busy: Reply = post(port, "/api/run", check_body("burxt", "print(1);\n", ""), "10.6.6.6");
+    let x40: Int = check(tally, busy.status == 503 && contains(busy.body, "busy"),
+        "with every sandbox in use, a fifth run is 503 busy", to_string(busy.status) + " " + clip(busy.body));
+    let released: Capture = os_capture_status("pkill -f " + quoted("flock -n -o " + data + "/slots/") + "; sleep 0.3; true");
+    let freed: Reply = post(port, "/api/run", check_body("burxt", "print(1);\n", ""), "10.6.6.6");
+    let x41: Int = check(tally, freed.status == 200, "…and once a slot frees, runs are accepted again",
+        to_string(freed.status) + " " + clip(freed.body));
+    let freed_body: String = await_run(port, run_id_of(freed.body), 60);
+
+    // Slowloris, or just Chrome's preconnects: more idle connections than there are workers, each
+    // sending nothing. A real request must still be answered at once.
+    let mutable idle: [Int] = [];
+    let mutable n_idle: Int = 0;
+    while n_idle < 20 {
+        match net_connect_ipv4(127, 0, 0, 1, port) {
+            Some(fd) => { let kept: Int = push(idle, fd); }
+            None => { }
+        }
+        n_idle += 1;
+    }
+    let x_idle_a: Int = check(tally, len(idle) == 20, "plant: 20 idle connections are open, more than the 6 workers",
+        to_string(len(idle)));
+    let mutable t0: Int = 0;
+    match time_wall_micros() { Some(us) => { t0 = us; } None => { } }
+    let through: Reply = get(port, "/api/status");
+    let mutable t1: Int = 0;
+    match time_wall_micros() { Some(us) => { t1 = us; } None => { } }
+    let waited_ms: Int = divide_floor(t1 - t0, 1000);
+    let x_idle: Int = check(tally, through.status == 200 && waited_ms < 1000,
+        "with 20 idle connections open, a real request is answered in " + to_string(waited_ms) + " ms",
+        to_string(through.status) + " after " + to_string(waited_ms) + " ms");
+    let mutable ci: Int = 0;
+    while ci < len(idle) {
+        let shut: Bool = net_close(idle[ci]);
+        ci += 1;
+    }
+
+    // `limit_ms` on every Run, and DELETE on a run.
+    let limited: Reply = get(port, "/api/run/" + run_id_of(freed.body));
+    let x_limit: Int = check(tally, int_of(field_of(parsed(limited.body), "limit_ms"), 0 - 1) == 10000
+        && int_of(field_of(parsed(bmx_result.body), "limit_ms"), 0 - 1) == 0,
+        "every Run carries limit_ms (Burxt 10000 from its declaration, BMX 0)",
+        clip(limited.body) + " | " + clip(bmx_result.body));
+    let cancel_done: Reply = ask(port, "DELETE", "/api/run/" + bmx_id, "", "", "");
+    let cancel_none: Reply = ask(port, "DELETE", "/api/run/aaaaaaaaaaaaaaaa", "", "", "");
+    let x_cancel_a: Int = check(tally, cancel_done.status == 409 && is_error_body(cancel_done)
+        && cancel_none.status == 404, "DELETE on a finished run is 409, on an unknown one 404",
+        to_string(cancel_done.status) + " " + to_string(cancel_none.status));
+
+    print("");
+    print("MCP: the transport");
+    let init: Reply = mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":"
+        + "\{\"protocolVersion\":\"2025-03-26\",\"capabilities\":\{\},\"clientInfo\":\{\"name\":\"t\",\"version\":\"1\"\}\}\}",
+        "10.3.3.3", "");
+    let init_result: Json = field_of(parsed(init.body), "result");
+    let m1: Int = check(tally, init.status == 200 && int_of(field_of(parsed(init.body), "id"), 0) == 1
+        && text_of(field_of(init_result, "protocolVersion")) == "2025-03-26"
+        && !is_null(field_of(field_of(init_result, "capabilities"), "tools"))
+        && text_of(field_of(field_of(init_result, "serverInfo"), "name")) == "comet"
+        && contains(text_of(field_of(init_result, "instructions")), "`guide`"),
+        "initialize echoes a supported protocolVersion, offers tools, and its instructions say to call guide first",
+        clip(init.body));
+    let init_new: Reply = mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"initialize\",\"params\":"
+        + "\{\"protocolVersion\":\"1999-01-01\"\}\}", "10.3.3.3", "");
+    let m2: Int = check(tally, text_of(field_of(field_of(parsed(init_new.body), "result"), "protocolVersion")) == "2025-06-18"
+        && contains(init_new.body, "\"id\":\"s\""),
+        "an unknown protocolVersion is answered with 2025-06-18, and a string id comes back as a string",
+        clip(init_new.body));
+    let note: Reply = mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"\}", "10.3.3.3", "");
+    let m3: Int = check(tally, note.status == 202 && len(note.body) == 0, "a notification is 202 with no body",
+        to_string(note.status) + " " + clip(note.body));
+    let pinged: Reply = mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"\}", "10.3.3.3", "");
+    let m4: Int = check(tally, pinged.status == 200 && contains(pinged.body, "\"result\":\{\}"), "ping answers \{\}",
+        clip(pinged.body));
+    let streamed: Reply = get(port, "/mcp/" + ws);
+    let m5: Int = check(tally, streamed.status == 405 && is_error_body(streamed)
+        && contains(header_of(streamed, "allow"), "POST"), "a GET (asking for an event stream) is 405, Allow: POST",
+        to_string(streamed.status) + " " + clip(streamed.body));
+    // PLANTS: a body that is not JSON, a method nobody serves, a tool nobody offers, a workspace that is not there.
+    let garbled: Reply = mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":", "10.3.3.3", "");
+    let m6: Int = check(tally, garbled.status == 400 && mcp_error_code(garbled) == 0 - 32700
+        && contains(garbled.body, "\"id\":null"), "a body that is not JSON is a -32700 parse error",
+        to_string(garbled.status) + " " + clip(garbled.body));
+    let unknown_method: Reply = mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"\}", "10.3.3.3", "");
+    let m7: Int = check(tally, mcp_error_code(unknown_method) == 0 - 32601 && contains(unknown_method.body, "resources/list"),
+        "an unknown method is -32601, naming it", clip(unknown_method.body));
+    let unknown_tool: Reply = mcp_tool(port, ws, "delete_everything", "\{\}", "10.3.3.3");
+    let m8: Int = check(tally, mcp_error_code(unknown_tool) == 0 - 32602 && contains(unknown_tool.body, "guide, check"),
+        "an unknown tool is -32602, listing the real ones", clip(unknown_tool.body));
+    let lost: Reply = mcp_post(port, "zzzzzzzzzzzz", "\{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\",\"params\":\{\}\}", "10.3.3.3", "");
+    let m9: Int = check(tally, mcp_error_code(lost) == 0 - 32001 && contains(lost.body, "Connect your agent")
+        && is_null(field_of(parsed(lost.body), "result")),
+        "an unknown workspace is a JSON-RPC error that says how to get a fresh connect command", clip(lost.body));
+    let batch: Reply = mcp_post(port, ws, "[\{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"\},"
+        + "\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"\}]", "10.3.3.3", "");
+    let m10: Int = check(tally, batch.status == 200 && len(list_of(parsed(batch.body))) == 1 && contains(batch.body, "\"id\":8"),
+        "a batch is answered element by element, notifications getting nothing", clip(batch.body));
+
+    print("");
+    print("MCP: the tools");
+    let listed_tools: Reply = mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"\}", "10.3.3.3", "");
+    let tools: [Json] = list_of(field_of(field_of(parsed(listed_tools.body), "result"), "tools"));
+    let mutable names: String = "";
+    let mutable schemas_ok: Bool = len(tools) > 0;
+    let mutable ti: Int = 0;
+    while ti < len(tools) {
+        names = names + text_of(field_of(tools[ti], "name")) + " ";
+        let schema: Json = field_of(tools[ti], "inputSchema");
+        if text_of(field_of(schema, "type")) != "object" || len(text_of(field_of(tools[ti], "description"))) < 20 {
+            schemas_ok = false;
+        }
+        ti += 1;
+    }
+    print("        tools/list: " + names);
+    let m11: Int = check(tally, names == "guide check run show list_assets upload_asset " && schemas_ok
+        && contains(listed_tools.body, "\"required\":[\"language\",\"source\"]")
+        && contains(listed_tools.body, "\"required\":[\"name\",\"base64\"]"),
+        "tools/list offers the six tools, each with an object input schema and a description", clip(listed_tools.body));
+
+    let guide_burxt: Reply = mcp_tool(port, ws, "guide", "\{\"language\":\"burxt\"\}", "10.3.3.3");
+    let guide_bmx: Reply = mcp_tool(port, ws, "guide", "\{\"language\":\"bmx\"\}", "10.3.3.3");
+    let guide_star: Reply = mcp_tool(port, ws, "guide", "\{\"language\":\"star\"\}", "10.3.3.3");
+    let guide_bad: Reply = mcp_tool(port, ws, "guide", "\{\"language\":\"cobol\"\}", "10.3.3.3");
+    let m12: Int = check(tally, !mcp_is_error(guide_burxt) && contains(mcp_text(guide_burxt), "Decimal<")
+        && contains(mcp_text(guide_bmx), "\{\{") && contains(mcp_text(guide_star), "to_text")
+        && mcp_is_error(guide_bad) && contains(mcp_text(guide_bad), "\"burxt\""),
+        "guide answers each language's reference, and an unknown language is a tool error",
+        clip(mcp_text(guide_burxt)) + " | " + clip(mcp_text(guide_bad)));
+
+    // The same plant as the page's check (x9a verified it really is at 2:14).
+    let agent_check: Reply = mcp_tool(port, ws, "check", code_args("burxt", typed), "10.3.3.3");
+    let m13: Int = check(tally, mcp_is_error(agent_check)
+        && contains(mcp_text(agent_check), "2:14–2:18 error: type mismatch")
+        && contains(mcp_text(agent_check), "\"line\":2,\"column\":14"),
+        "check on a Burxt type error is isError, with `2:14–2:18 error: …` and the raw JSON", clip(mcp_text(agent_check)));
+    let agent_clean: Reply = mcp_tool(port, ws, "check", code_args("burxt", "print(\"ok\");\n"), "10.3.3.3");
+    let m14: Int = check(tally, !mcp_is_error(agent_clean) && contains(mcp_text(agent_clean), "checks clean"),
+        "check on a correct program is not an error", clip(mcp_text(agent_clean)));
+    let agent_leak: Reply = mcp_tool(port, ws, "check", code_args("burxt", leak_source), "10.3.3.3");
+    let m15: Int = check(tally, mcp_is_error(agent_leak) && contains(mcp_text(agent_leak), "not read")
+        && !contains(agent_leak.body, "CANARY"),
+        "an agent's `use` outside std/ is refused the same way, and the file is never read", clip(mcp_text(agent_leak)));
+    let no_source: Reply = mcp_tool(port, ws, "check", "\{\"language\":\"burxt\"\}", "10.3.3.3");
+    let m16: Int = check(tally, mcp_is_error(no_source) && contains(mcp_text(no_source), "`source` is missing"),
+        "a check with no source is a tool error saying so", clip(mcp_text(no_source)));
+
+    let agent_bmx: Reply = mcp_tool(port, ws, "run", "\{\"language\":\"bmx\",\"source\":\"# Hi \{\{ name \}\}\\n\","
+        + "\"bindings\":\{\"name\":\"<Ada>\"\}\}", "10.3.3.3");
+    let m17: Int = check(tally, !mcp_is_error(agent_bmx) && contains(mcp_text(agent_bmx), "Hi &lt;Ada&gt;")
+        && contains(mcp_text(agent_bmx), "exit: 0"),
+        "run renders BMX with bindings given as an object, escaped", clip(mcp_text(agent_bmx)));
+    let agent_wont: Reply = mcp_tool(port, ws, "run", code_args("burxt", typed), "10.3.3.3");
+    let m18: Int = check(tally, mcp_is_error(agent_wont) && contains(mcp_text(agent_wont), "did not compile")
+        && contains(mcp_text(agent_wont), "2:14–2:18 error"),
+        "a run that does not compile is isError with its problems, and nothing runs", clip(mcp_text(agent_wont)));
+    let sandbox_status: Reply = get(port, "/api/status");
+    let agent_hello: Reply = mcp_tool(port, ws, "run", code_args("burxt", "print(\"hello\");\n"), "10.3.3.3");
+    if docker_up && contains(sandbox_status.body, "\"burxt\":\{\"check\":true,\"run\":true\}") {
+        let m19: Int = check(tally, !mcp_is_error(agent_hello) && contains(mcp_text(agent_hello), "stdout:\nhello\n")
+            && contains(mcp_text(agent_hello), "exit: 0"), "run executes Burxt in the sandbox and returns stdout",
+            clip(mcp_text(agent_hello)));
+    } else {
+        let m19: Int = check(tally, mcp_is_error(agent_hello) && contains(mcp_text(agent_hello), "not provisioned")
+            && contains(mcp_text(agent_hello), "exit: none"),
+            "with no sandbox, run says so honestly: isError, `not provisioned`, no exit code", clip(mcp_text(agent_hello)));
+        let s_m19: Int = skip(tally, "an agent's Burxt run in the sandbox", "docker is not running or burxt is not provisioned");
+    }
+    let agent_star: Reply = mcp_tool(port, ws, "run", code_args("star", ":props: n: Int\n:!props:\n\nNumber \{\{ to_string(n) \}\}\n"), "10.3.3.3");
+    let m20: Int = check(tally, contains(mcp_text(agent_star), "pure function showcase(")
+        && contains(mcp_text(agent_star), "to_text") && !contains(mcp_text(agent_star), "\npreview: "),
+        "run on a stateless star component returns its generated Burxt and why there is no preview",
+        clip(mcp_text(agent_star)));
+    if docker_up && contains(sandbox_status.body, "\"preview\":true") {
+        let star_sample: String = read_declaration("environments/star.json").sample;
+        let agent_preview: Reply = mcp_tool(port, ws, "run", code_args("star", star_sample), "10.3.3.3");
+        let m21: Int = check(tally, contains(mcp_text(agent_preview), "preview: http://127.0.0.1/p/"),
+            "run on a stateful star component answers the preview as an absolute URL", clip(mcp_text(agent_preview)));
+    } else {
+        let s_m21: Int = skip(tally, "an agent's star preview, as an absolute URL", "docker is not running or star is not provisioned");
+    }
+    let shown: Reply = mcp_tool(port, ws, "show", code_args("bmx", "# Shown by the agent\n"), "10.3.3.3");
+    let m22: Int = check(tally, !mcp_is_error(shown) && contains(mcp_text(shown), "editor now holds"),
+        "show puts code in the editor", clip(mcp_text(shown)));
+
+    let agent_assets: Reply = mcp_tool(port, ws, "list_assets", "\{\}", "10.3.3.3");
+    let m23: Int = check(tally, !mcp_is_error(agent_assets) && contains(mcp_text(agent_assets), "logo.png  image/png  "
+        + to_string(len(png)) + " bytes  http://127.0.0.1/w/" + ws + "/assets/logo.png"),
+        "list_assets gives name, type, bytes and an absolute URL", clip(mcp_text(agent_assets)));
+    // The forwarded scheme is believed from the local proxy (this test connects from 127.0.0.1).
+    let proxied: Reply = mcp_post(port, ws, "\{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":"
+        + "\{\"name\":\"list_assets\",\"arguments\":\{\}\}\}", "10.3.3.3", "https");
+    let m24: Int = check(tally, contains(mcp_text(proxied), "https://127.0.0.1/w/" + ws + "/assets/logo.png"),
+        "behind the local proxy, URLs use X-Forwarded-Proto", clip(mcp_text(proxied)));
+    let b64: String = encoding_base64_encode(png_bytes);
+    let uploaded: Reply = mcp_tool(port, ws, "upload_asset", "\{\"name\":\"agent.png\",\"base64\":" + json_string(b64) + "\}",
+        "10.3.3.4");
+    let agent_png: Reply = get(port, "/w/" + ws + "/assets/agent.png");
+    let m25: Int = check(tally, !mcp_is_error(uploaded) && agent_png.status == 200
+        && hash_hex(sha256_text(agent_png.body)) == hash_hex(sha256_text(png)),
+        "upload_asset stores the decoded bytes, served back identical", clip(mcp_text(uploaded)));
+    let data_url: Reply = mcp_tool(port, ws, "upload_asset", "\{\"name\":\"agent2.png\",\"base64\":"
+        + json_string("data:image/png;base64," + b64) + "\}", "10.3.3.4");
+    let bad_upload_name: Reply = mcp_tool(port, ws, "upload_asset", "\{\"name\":\"../x.png\",\"base64\":" + json_string(b64) + "\}",
+        "10.3.3.4");
+    let bad_b64: Reply = mcp_tool(port, ws, "upload_asset", "\{\"name\":\"y.png\",\"base64\":\"%%%not base64\"\}", "10.3.3.4");
+    let m26: Int = check(tally, !mcp_is_error(data_url) && mcp_is_error(bad_upload_name)
+        && contains(mcp_text(bad_upload_name), "1–64 characters") && !file_is_file(data + "/workspaces/x.png")
+        && mcp_is_error(bad_b64) && contains(mcp_text(bad_b64), "not valid base64"),
+        "a data: URL is accepted; a bad name gets the page's own rule, and bad base64 says so",
+        clip(mcp_text(bad_upload_name)) + " | " + clip(mcp_text(bad_b64)));
+    // PLANT: 3 MiB of image, over the page's 2 MiB limit — refused by the page's own handler.
+    let big_png: String = encoding_base64_encode(to_bytes(string_repeat("x", 2200000)));
+    let big_upload: Reply = mcp_tool(port, ws, "upload_asset", "\{\"name\":\"big2.png\",\"base64\":" + json_string(big_png) + "\}",
+        "10.3.3.4");
+    let m27: Int = check(tally, mcp_is_error(big_upload) && contains(mcp_text(big_upload), "2 MiB"),
+        "an agent's upload over 2 MiB gets the page's 413 sentence", clip(mcp_text(big_upload)));
+
+    // The budgets are the page's: an address that spent its checks on the page has none left over MCP.
+    let mutable spent: Int = 0;
+    while spent < 120 {
+        let one: Reply = post(port, "/api/check", check_body("bmx", "# ok\n", ""), "10.2.2.2");
+        spent += 1;
+    }
+    let over: Reply = mcp_tool(port, ws, "check", code_args("bmx", "# ok\n"), "10.2.2.2");
+    let m28: Int = check(tally, mcp_is_error(over) && contains(mcp_text(over), "too many checks"),
+        "checks over MCP spend the page's per-address budget", clip(mcp_text(over)));
+
+    let agent_feed: Reply = get(port, "/api/workspace/" + ws + "/events?after=0");
+    let mut_events: [Json] = list_of(field_of(parsed(agent_feed.body), "events"));
+    let mutable agent_kinds: String = "";
+    // The page replays ONLY `by:"agent"`, so any other spelling ("mcp") would be invisible to the visitor.
+    // Every event is "page" or "agent", and the events this section's MCP calls made are "agent".
+    let mutable stray_by: String = "";
+    let mutable shown_by: String = "";
+    let mutable ei: Int = 0;
+    while ei < len(mut_events) {
+        let by: String = text_of(field_of(mut_events[ei], "by"));
+        if by == "agent" {
+            agent_kinds = agent_kinds + text_of(field_of(mut_events[ei], "kind")) + " ";
+        } else {
+            if by != "page" {
+                stray_by = stray_by + by + " ";
+            }
+        }
+        if text_of(field_of(mut_events[ei], "source")) == "# Shown by the agent\n" {
+            shown_by = by;
+        }
+        ei += 1;
+    }
+    let m29: Int = check(tally, contains(agent_kinds, "check") && contains(agent_kinds, "run")
+        && contains(agent_kinds, "edit") && shown_by == "agent" && len(stray_by) == 0
+        && contains(agent_feed.body, "\"by\":\"agent\""),
+        "the agent's checks, runs and edits are in /events with by:\"agent\" (" + agent_kinds + ")",
+        clip(agent_feed.body));
+
+    print("");
+    print("MCP: every example in the guides checks as its fence says");
+    let mutable gi: Int = 0;
+    let guide_names: [String] = ["burxt", "bmx", "star"];
+    while gi < len(guide_names) {
+        let guide_path: String = "guides/" + guide_names[gi] + ".md";
+        let guide_text: String = read_or_empty_log(guide_path);
+        let blocks: [Fenced] = fenced_blocks(guide_text);
+        let mutable passing: Int = 0;
+        let mutable refusing: Int = 0;
+        let mutable wrong: String = "";
+        let mutable bi: Int = 0;
+        while bi < len(blocks) {
+            let verdict: Reply = mcp_tool(port, ws, "check", code_args(blocks[bi].lang, blocks[bi].source), "10.1.1." + to_string(gi + 1));
+            let refused: Bool = mcp_is_error(verdict);
+            if blocks[bi].must_pass {
+                passing += 1;
+            } else {
+                refusing += 1;
+            }
+            if refused == blocks[bi].must_pass {
+                wrong = wrong + guide_path + ":" + to_string(blocks[bi].line) + " " + clip(mcp_text(verdict)) + "\n        ";
+            }
+            bi += 1;
+        }
+        let mg: Int = check(tally, len(wrong) == 0 && len(blocks) == fence_count(guide_text) && passing >= 3 && refusing >= 1,
+            guide_path + ": " + to_string(passing) + " examples check clean and " + to_string(refusing)
+                + " are refused, as their fences say", "found " + to_string(len(blocks)) + " of "
+                + to_string(fence_count(guide_text)) + " fences\n        " + wrong);
+        gi += 1;
+    }
+
+    print("");
+    print("runs in the sandbox");
+    let status: Reply = get(port, "/api/status");
+    let can_run: Bool = docker_up && contains(status.body, "\"burxt\":\{\"check\":true,\"run\":true\}");
+    // A compile error never reaches the sandbox: it comes back as diagnostics, with no exit code.
+    let wont: Reply = post(port, "/api/run", check_body("burxt", typed, ""), "10.5.5.5");
+    let wont_body: String = await_run(port, run_id_of(wont.body), 30);
+    let x43: Int = check(tally, truth_of(field_of(parsed(wont_body), "done"))
+        && int_of(field_of(first_diag(wont_body), "line"), 0) == 2 && is_null(field_of(parsed(wont_body), "exit")),
+        "a run that does not compile is done with the diagnostic and exit null", clip(wont_body));
+    if can_run {
+        let hello: Reply = post(port, "/api/run", check_body("burxt",
+            "use \"std/files.bx\";\nprint(\"hello\");\nmatch file_size(\"/work/assets/logo.png\") \{\n"
+            + "    Some(n) => \{ print(to_string(n)); \}\n    None => \{ print(\"no asset\"); \}\n\}\n",
+            ",\"workspace\":" + json_string(ws)), "10.5.5.5");
+        let hello_body: String = await_run(port, run_id_of(hello.body), 90);
+        let x44: Int = check(tally, text_of(field_of(parsed(hello_body), "stdout")) == "hello\n" + to_string(len(png)) + "\n"
+            && int_of(field_of(parsed(hello_body), "exit"), 0 - 1) == 0,
+            "a Burxt run prints, exits 0, and reads the workspace's asset at /work/assets", clip(hello_body));
+        let writing: Reply = post(port, "/api/run", check_body("burxt",
+            "use \"std/files.bx\";\nlet w: Int = file_write(\"/work/assets/evil.png\", \"x\");\nprint(to_string(w));\n",
+            ",\"workspace\":" + json_string(ws)), "10.5.5.5");
+        let writing_body: String = await_run(port, run_id_of(writing.body), 90);
+        let after_write: Reply = get(port, "/api/workspace/" + ws);
+        let x45: Int = check(tally, !contains(after_write.body, "evil.png"),
+            "the assets mount is read-only: a run cannot add an image", clip(writing_body));
+        let looping: Reply = post(port, "/api/run", check_body("burxt",
+            "let mutable i: Int = 0;\nwhile true \{ i = i + 1; \}\n", ""), "10.5.5.6");
+        let loop_id: String = run_id_of(looping.body);
+        let mutable has_container: Bool = false;
+        let mutable waits: Int = 0;
+        while !has_container && waits < 120 {
+            has_container = file_is_file(data + "/runs/" + loop_id + "/container");
+            let slept: Bool = os_sleep(250);
+            waits += 1;
+        }
+        let x_c1: Int = check(tally, has_container, "plant: the looping run really started a container", loop_id);
+        let cancel: Reply = ask(port, "DELETE", "/api/run/" + loop_id, "", "", "");
+        let cancelled_body: String = await_run(port, loop_id, 8);
+        let x_c2: Int = check(tally, cancel.status == 200 && contains(cancel.body, "\"cancelled\":\"" + loop_id)
+            && truth_of(field_of(parsed(cancelled_body), "done")) && contains(cancelled_body, "cancelled")
+            && !truth_of(field_of(parsed(cancelled_body), "timed_out")),
+            "DELETE /api/run/<id> stops a running sandbox run well before its 10 s deadline", clip(cancelled_body));
+    } else {
+        let s1: Int = skip(tally, "a Burxt run in the sandbox", "docker is not running or burxt is not provisioned");
+    }
+    let can_preview: Bool = docker_up && contains(status.body, "\"preview\":true");
+    let sample: String = read_declaration("environments/star.json").sample;
+    if can_preview {
+        let preview_run: Reply = post(port, "/api/run", check_body("star", sample, ""), "10.4.4.4");
+        let preview_body: String = await_run(port, run_id_of(preview_run.body), 120);
+        let url: String = text_of(field_of(parsed(preview_body), "preview"));
+        let page: Reply = get(port, url);
+        let module: Reply = get(port, url + "showcase.wasm");
+        let driver: Reply = get(port, url + "app.js");
+        let x46: Int = check(tally, string_starts_with(url, "/p/") && page.status == 200
+            && contains(page.body, "showcase.wasm") && contains(header_of(page, "content-security-policy"), "sandbox")
+            && module.status == 200 && header_of(module, "content-type") == "application/wasm"
+            && substring(module.body, 1, 3) == "asm" && driver.status == 200 && contains(driver.body, "export"),
+            "a star run builds to wasm and is served as a sandboxed preview page", clip(preview_body));
+    } else {
+        let s2: Int = skip(tally, "a star preview built in the sandbox", "docker is not running or star is not provisioned");
+    }
+    let stateless: Reply = post(port, "/api/run", check_body("star", ":props: n: Int\n:!props:\n\nNumber \{\{ to_string(n) \}\}\n", ""), "10.4.4.4");
+    let stateless_body: String = await_run(port, run_id_of(stateless.body), 30);
+    let x47: Int = check(tally, is_null(field_of(parsed(stateless_body), "preview"))
+        && contains(text_of(field_of(parsed(stateless_body), "stdout")), "pure function showcase(")
+        && contains(text_of(field_of(parsed(stateless_body), "stderr")), "to_text"),
+        "a star component with no state shows its generated Burxt and says why there is no preview",
+        clip(stateless_body));
+
+    print("");
+    print("workers");
+    let before: Int = workers_rss_kb(master);
+    let mutable k: Int = 0;
+    while k < 600 {
+        let one: Reply = get(port, "/api/workspace/" + ws);
+        k += 1;
+    }
+    let after_rss: Int = workers_rss_kb(master);
+    let x48: Int = check(tally, before > 0 && after_rss - before < 20480,
+        "600 requests leave the workers' memory flat (" + to_string(before) + " KB -> "
+            + to_string(after_rss) + " KB)", to_string(after_rss - before) + " KB grown");
+}
+
+let stopped: Capture = os_capture_status("kill " + master + " 2>/dev/null; sleep 1.5; true");
+let lingering: Capture = os_capture_status("ps -o pid= --ppid " + master + " 2>/dev/null | wc -l");
+let x_stop: Int = check(tally, string_to_int(string_trim(lingering.output), 1) == 0,
+    "stopping the master stops every worker within a second and a half", string_trim(lingering.output) + " left");
+let cleaned: Capture = os_capture_status("rm -rf " + quoted(scratch));
+
+print("");
+print(to_string(tally.ran) + " checked, " + to_string(tally.broken) + " broken, "
+    + to_string(tally.skipped) + " skipped");
+if tally.broken > 0 {
+    exit(1);
+}

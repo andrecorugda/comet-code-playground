@@ -1,0 +1,128 @@
+use "std/string.bx";
+
+// Images the visitor drops on the page or picks with Upload. The page only knows it was handed some
+// files; which ones are accepted, and under what name, is decided here — the same limits the server
+// enforces (contract: ≤ 2 MiB each, ≤ 20 per workspace, `[a-z0-9._-]{1,64}` with an image extension),
+// checked first so a refusal arrives instantly and says what to do instead.
+//
+// The page describes each file as one line: `index \t name \t bytes \t type`.
+
+class Picked {
+    index: String,
+    name: String,
+    bytes: Int,
+    kind: String,
+}
+
+pure function max_asset_bytes() -> Int { return 2097152; }
+pure function max_assets() -> Int { return 20; }
+
+pure function picked_of(payload: String) -> [Picked] allocates {
+    let mutable out: [Picked] = [];
+    let lines: [String] = string_split(payload, "\n");
+    for line in lines {
+        let f: [String] = string_split(line, "\t");
+        if len(f) >= 4 {
+            let a: Int = push(out, Picked { index: f[0], name: f[1], bytes: string_to_int(f[2], 0),
+                kind: string_to_lower_ascii(f[3]) });
+        }
+    }
+    return out;
+}
+
+pure function extension_of(name: String) -> String allocates {
+    let at: Int = string_rfind(name, ".");
+    if at < 0 { return ""; }
+    return string_to_lower_ascii(substring(name, at + 1, len(name) - at - 1));
+}
+
+pure function image_extension(ext: String) -> Bool {
+    return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "svg";
+}
+
+pure function extension_for(kind: String) -> String {
+    if kind == "image/png" { return "png"; }
+    if kind == "image/jpeg" { return "jpg"; }
+    if kind == "image/gif" { return "gif"; }
+    if kind == "image/webp" { return "webp"; }
+    if kind == "image/svg+xml" { return "svg"; }
+    return "";
+}
+
+// `My Photo (1).PNG` → `my-photo-1.png`. Lower case, runs of anything else become one `-`, at most 64
+// characters with the extension kept, and never a name that starts with a dot.
+pure function safe_name(name: String, kind: String) -> String allocates {
+    let mutable ext: String = extension_of(name);
+    let mutable stem: String = name;
+    let dot: Int = string_rfind(name, ".");
+    if dot > 0 && image_extension(ext) { stem = substring(name, 0, dot); }
+    if !image_extension(ext) { ext = extension_for(kind); }
+    if ext == "jpeg" { ext = "jpg"; }
+    let mutable clean: String = "";
+    let mutable dash: Bool = false;
+    let mutable i: Int = 0;
+    while i < len(stem) {
+        let b: Int = byte_at(stem, i);
+        let mutable c: Int = b;
+        if b >= 65 && b <= 90 { c = b + 32; }
+        let keep: Bool = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+        if keep {
+            clean = clean + byte_as_string(c);
+            dash = false;
+        } else if !dash && len(clean) > 0 {
+            clean = clean + "-";
+            dash = true;
+        }
+        i += 1;
+    }
+    while len(clean) > 0 && byte_at(clean, len(clean) - 1) == 45 {
+        clean = substring(clean, 0, len(clean) - 1);
+    }
+    if len(clean) == 0 { clean = "image"; }
+    let room: Int = 63 - len(ext);
+    if len(clean) > room { clean = substring(clean, 0, room); }
+    return clean + "." + ext;
+}
+
+// Why this file cannot be added, as a sentence — or the empty String when it can.
+pure function refusal(p: Picked, already: Int) -> String allocates {
+    let ext: String = extension_of(p.name);
+    let typed: Bool = len(extension_for(p.kind)) > 0;
+    if !typed && !image_extension(ext) {
+        return p.name + " is not an image comet can serve — use PNG, JPEG, GIF, WebP or SVG.";
+    }
+    if p.bytes > max_asset_bytes() {
+        return p.name + " is larger than 2 MB. Export it smaller and drop it again.";
+    }
+    if already >= max_assets() {
+        return "A workspace holds 20 images. Remove one to add " + p.name + ".";
+    }
+    return "";
+}
+
+// The files to upload, as `index/safe-name` (a slash, because the star driver splits commands on tabs), in the order they were given.
+pure function uploads_of(payload: String, already: Int) -> [String] allocates {
+    let mutable out: [String] = [];
+    let mutable count: Int = already;
+    let files: [Picked] = picked_of(payload);
+    for p in files {
+        if len(refusal(p, count)) == 0 {
+            let a: Int = push(out, p.index + "/" + safe_name(p.name, p.kind));
+            count += 1;
+        }
+    }
+    return out;
+}
+
+// What to tell the visitor about the files that were refused, or the empty String.
+pure function refusals_of(payload: String, already: Int) -> String allocates {
+    let mutable said: String = "";
+    let mutable count: Int = already;
+    let files: [Picked] = picked_of(payload);
+    for p in files {
+        let why: String = refusal(p, count);
+        if len(why) == 0 { count += 1; }
+        else if len(said) == 0 { said = why; }
+    }
+    return said;
+}

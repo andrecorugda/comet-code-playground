@@ -1,0 +1,195 @@
+use "std/string.bx";
+use "std/json.bx";
+use "./marks.bx";
+
+// What crosses the wire, read and written in one place: the server's JSON (contract: comet v2) and the
+// component's own state, which the page holds between events as text.
+//
+// Every reader FALLS BACK rather than failing. A field the server did not send reads as its empty
+// value, so a newer server adding a field, or an older one missing one, degrades a pane instead of
+// taking the page down.
+
+class Asset {
+    name: String,
+    url: String,
+    bytes: Int,
+    kind: String,
+}
+
+pure function jtext(v: Json, name: String) -> String {
+    match json_at(v, name) {
+        None => { return ""; }
+        Some(found) => {
+            match json_as_text(found) {
+                None => { return ""; }
+                Some(s) => { return s; }
+            }
+        }
+    }
+}
+
+pure function jint(v: Json, name: String, fallback: Int) -> Int {
+    match json_at(v, name) {
+        None => { return fallback; }
+        Some(found) => {
+            match json_as_int(found) {
+                None => { return fallback; }
+                Some(n) => { return n; }
+            }
+        }
+    }
+}
+
+pure function jbool(v: Json, name: String) -> Bool {
+    match json_at(v, name) {
+        None => { return false; }
+        Some(found) => {
+            match json_as_truth(found) {
+                None => { return false; }
+                Some(b) => { return b; }
+            }
+        }
+    }
+}
+
+pure function jhas(v: Json, name: String) -> Bool {
+    match json_at(v, name) {
+        None => { return false; }
+        Some(found) => {
+            match found {
+                Null => { return false; }
+                Truth(b) => { return true; }
+                Number(n) => { return true; }
+                Text(t) => { return true; }
+                List(l) => { return true; }
+                Object(o) => { return true; }
+            }
+        }
+    }
+}
+
+pure function jlist(v: Json, name: String) -> [Json] allocates {
+    let empty: [Json] = [];
+    match json_at(v, name) {
+        None => { return empty; }
+        Some(found) => {
+            match found {
+                List(items) => { return items; }
+                Null => { return empty; }
+                Truth(b) => { return empty; }
+                Number(n) => { return empty; }
+                Text(t) => { return empty; }
+                Object(o) => { return empty; }
+            }
+        }
+    }
+}
+
+pure function jobject(v: Json, name: String) -> Option<Json> {
+    match json_at(v, name) {
+        None => { return Option.None; }
+        Some(found) => {
+            match found {
+                Object(o) => { return Option.Some(found); }
+                Null => { return Option.None; }
+                Truth(b) => { return Option.None; }
+                Number(n) => { return Option.None; }
+                Text(t) => { return Option.None; }
+                List(l) => { return Option.None; }
+            }
+        }
+    }
+}
+
+// ---- diagnostics ---------------------------------------------------------------------------------
+
+pure function diag_of(d: Json) -> Diag {
+    let line: Int = jint(d, "line", 1);
+    let col: Int = jint(d, "column", 1);
+    let mutable sev: String = jtext(d, "severity");
+    if sev != "warning" { sev = "error"; }
+    return Diag { sev: sev, msg: jtext(d, "message"), line: line, col: col,
+        end_line: jint(d, "endLine", line), end_col: jint(d, "endColumn", col) };
+}
+
+pure function diags_in(v: Json, name: String) -> [Diag] allocates {
+    let mutable out: [Diag] = [];
+    let items: [Json] = jlist(v, name);
+    for d in items { let a: Int = push(out, diag_of(d)); }
+    return out;
+}
+
+pure function diags_json(diags: [Diag]) -> Json allocates {
+    let mutable rows: [Json] = [];
+    for d in diags {
+        let mutable f: [Field] = [];
+        let a: Int = push(f, json_field("severity", json_text(d.sev)));
+        let b: Int = push(f, json_field("message", json_text(d.msg)));
+        let c: Int = push(f, json_field("line", json_int(d.line)));
+        let e: Int = push(f, json_field("column", json_int(d.col)));
+        let g: Int = push(f, json_field("endLine", json_int(d.end_line)));
+        let h: Int = push(f, json_field("endColumn", json_int(d.end_col)));
+        let r: Int = push(rows, json_object(f));
+    }
+    return json_list(rows);
+}
+
+// ---- assets --------------------------------------------------------------------------------------
+
+pure function assets_in(v: Json, name: String) -> [Asset] allocates {
+    let mutable out: [Asset] = [];
+    let items: [Json] = jlist(v, name);
+    for a in items {
+        let x: Int = push(out, Asset { name: jtext(a, "name"), url: jtext(a, "url"),
+            bytes: jint(a, "bytes", 0), kind: jtext(a, "type") });
+    }
+    return out;
+}
+
+pure function assets_json(assets: [Asset]) -> Json allocates {
+    let mutable rows: [Json] = [];
+    for a in assets {
+        let mutable f: [Field] = [];
+        let b: Int = push(f, json_field("name", json_text(a.name)));
+        let c: Int = push(f, json_field("url", json_text(a.url)));
+        let d: Int = push(f, json_field("bytes", json_int(a.bytes)));
+        let e: Int = push(f, json_field("type", json_text(a.kind)));
+        let r: Int = push(rows, json_object(f));
+    }
+    return json_list(rows);
+}
+
+// ---- requests ------------------------------------------------------------------------------------
+
+pure function request_body(lang: String, source: String, bindings: String, ws: String) -> String allocates {
+    let mutable f: [Field] = [];
+    let a: Int = push(f, json_field("lang", json_text(lang)));
+    let b: Int = push(f, json_field("source", json_text(source)));
+    if lang == "bmx" && len(string_trim(bindings)) > 0 {
+        let c: Int = push(f, json_field("bindings", json_text(bindings)));
+    }
+    if len(ws) > 0 {
+        let d: Int = push(f, json_field("workspace", json_text(ws)));
+    }
+    return json_render(json_object(f));
+}
+
+// ---- small formatting ----------------------------------------------------------------------------
+
+pure function plural(n: Int, one: String, many: String) -> String allocates {
+    if n == 1 { return "1 " + one; }
+    return to_string(n) + " " + many;
+}
+
+pure function size_label(bytes: Int) -> String allocates {
+    if bytes < 1024 { return to_string(bytes) + " B"; }
+    if bytes < 1048576 { return to_string(divide_floor(bytes, 1024)) + " KB"; }
+    let tenths: Int = divide_floor(bytes * 10, 1048576);
+    return to_string(divide_floor(tenths, 10)) + "." + to_string(remainder(tenths, 10)) + " MB";
+}
+
+pure function ms_label(ms: Int) -> String allocates {
+    if ms < 1000 { return to_string(ms) + " ms"; }
+    let tenths: Int = divide_floor(ms, 100);
+    return to_string(divide_floor(tenths, 10)) + "." + to_string(remainder(tenths, 10)) + " s";
+}

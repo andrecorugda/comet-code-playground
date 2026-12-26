@@ -1,0 +1,18 @@
+// Money is counted, not poured. Decimal<2> is an exact number of cents,
+// so 19.99 × 3 is 59.97 — never 59.96999999999999.
+
+let price:    Decimal<2> = $19.99;
+let quantity: Int        = 3;
+let subtotal: Decimal<2> = price * quantity;
+
+// A tax rate has four places, so the product has six. Landing it back on
+// two places means rounding — and the type has to say which way.
+let rate:  Decimal<4>                = 8.25%;
+let tax:   Decimal<2, RoundHalfEven> = subtotal * rate;
+let total: Decimal<2, RoundHalfEven> = subtotal + tax;
+
+print("subtotal  " + to_string(subtotal));
+print("tax       " + to_string(tax));
+print("total     " + to_string(total));
+
+// Try it: delete `, RoundHalfEven` on line 11 and watch the editor.

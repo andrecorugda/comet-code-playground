@@ -1,55 +1,40 @@
 // Everything comet needs, running locally, in one command.
 //
-//     burxt run app.bx
+//     burxt run app.bx               # http://localhost:3000
+//     burxt run app.bx -- 8080       # another port
 //
 // **Named `app.bx` on Andre's convention: the default entry point, overridable.** `burxt run` still
 // wants the filename today — there is no zero-argument form and `burxt.package` takes only `name`,
-// `version` and `dependency`, both measured rather than assumed. The convention is relayed to the
-// language session with this file as the caller; naming it now means the command shortens to
-// `burxt run` the day it lands, and nothing here has to move.
+// `version` and `dependency`, both measured rather than assumed.
 //
-// Starts the control plane and the static server, provisions any environment that is not ready, prints
-// the URLs, and waits. Press Enter and it stops both.
+// Builds `comet` if its source is newer than the binary, provisions the sandbox images when Docker
+// answers, starts the one server, prints the URL, and waits. Press Enter and it stops.
 //
 // **It waits on stdin rather than trapping a signal**, because a Burxt program has no signal handler to
-// install — so Ctrl-C would leave two orphans behind. Blocking on a read means the stop path is the
-// ordinary one, and the thing that kills the children is the same code that started them.
+// install. Ctrl-C works too: it reaches the whole foreground process group, and comet's workers notice
+// their master is gone within a second and leave.
 use "std/files.bx";
 use "std/string.bx";
 use "std/http.bx";
 use "std/os.bx";
 
-// **3000 for the page, because that is the port a web developer reaches for.** The control plane sits
-// beside it on 3001. Both overridable: `burxt run app.bx -- <page> <control>` — the page first, because that is
-// the one you open.
-//
-// It was 8080/8000 and then 7788/7789, and the reason for moving twice is worth keeping: this machine
-// already runs an nginx on 8080, so the control plane could not bind, and the first version reported
-// "the control plane never answered" — the symptom — while its own log said `cannot listen on 8080` one
-// line away. 3000 and 3001 were measured free here; if they are not on yours, the arguments are why.
-const PAGE: Int = 3000;
-const CONTROL: Int = 3001;
+const PORT: Int = 3000;
 
 // **A binary that exists is not a binary that is current, and trusting one hid a source that had
-// stopped compiling.** This returned early on `file_exists`, so a locally-built `comet-service` from
-// before an edit satisfied it — and a fresh clone was the first thing to discover the file no longer
-// built. The class is the one this family keeps meeting: the local tree had something a clean checkout
-// did not, and the check that should have noticed was the one skipping the work.
-//
-// `find -newer` is the make-like question: rebuild when the source is newer than the binary. Cheap, and
-// it cannot be satisfied by a leftover.
-function built(path: String, source: String) -> Bool touches files, commands, input {
+// stopped compiling.** `find -newer` is the make-like question — rebuild when any source is newer than
+// the binary — and it cannot be satisfied by a leftover.
+function built(path: String, sources: String) -> Bool touches files, commands, input {
     if file_exists(path) {
         let stale: Capture = os_capture_status(
-            "find " + file_quote(source) + " -newer " + file_quote(path) + " 2>/dev/null");
+            "find " + sources + " -name '*.bx' -newer " + file_quote(path) + " 2>/dev/null");
         if len(string_trim(stale.output)) == 0 {
             return true;
         }
-        print("  " + source + " is newer than " + path + " — rebuilding");
+        print("  " + sources + " changed since " + path + " was built — rebuilding");
+    } else {
+        print("  building " + path);
     }
-    print("  building " + path);
-    let made: Capture = os_capture_status("burxt build " + file_quote(source) + " -o "
-        + file_quote(path) + " 2>&1");
+    let made: Capture = os_capture_status("burxt build service/comet.bx -o " + file_quote(path) + " 2>&1");
     if made.code != 0 {
         print_error(made.output + made.errors);
         return false;
@@ -57,98 +42,72 @@ function built(path: String, source: String) -> Bool touches files, commands, in
     return true;
 }
 
-if !built("./comet-service", "service/comet-service.bx") {
+if !built("./comet", "service") {
     exit(1);
 }
-if !built("./comet-serve", "serve.bx") {
+if !file_exists("web/index.html") {
+    print_error("comet: web/index.html is missing — run this from the repository root.");
     exit(1);
 }
-if !file_exists("web/comet-engine.wasm") || !file_exists("web/playground.wasm") {
-    print_error("comet: web/comet-engine.wasm or web/playground.wasm is missing. The README's build");
-    print_error("           block writes both — the link step is the one people skip.");
-    exit(1);
+if !file_exists(".burxt/packages") {
+    print("  fetching star and BMX (burxt fetch)");
+    let fetched: Capture = os_capture_status("burxt fetch 2>&1");
+    if fetched.code != 0 {
+        print_error(fetched.output + fetched.errors);
+        exit(1);
+    }
 }
 
-let mutable control_port: Int = CONTROL;
-let mutable page_port: Int = PAGE;
+let mutable port: Int = PORT;
 if os_arg_count() > 1 {
-    page_port = string_to_int(os_arg(1), PAGE);
-}
-if os_arg_count() > 2 {
-    control_port = string_to_int(os_arg(2), CONTROL);
+    port = string_to_int(os_arg(1), PORT);
 }
 
-let control: Capture = os_capture_status("./comet-service --serve " + to_string(control_port)
-    + " >/tmp/comet-control.log 2>&1 & echo $!");
-let control_pid: String = string_trim(control.output);
-let page: Capture = os_capture_status("./comet-serve web " + to_string(page_port)
-    + " >/tmp/comet-page.log 2>&1 & echo $!");
-let page_pid: String = string_trim(page.output);
+// **Provisioned before the server starts, because a public server must not offer it as an endpoint.**
+// A first build takes minutes; every one after finds the image already built for that declaration.
+let docker: Capture = os_capture_status("docker info >/dev/null 2>&1");
+if docker.code == 0 {
+    print("  provisioning the sandboxes (the first time takes a few minutes)");
+    let provisioned: Capture = os_capture_status("./comet --provision 2>&1");
+    print(string_trim(provisioned.output));
+} else {
+    print("  Docker is not running: checking every language and running BMX work; Burxt runs and star");
+    print("  previews need Docker — start it and run this again.");
+}
 
-// Wait for the control plane rather than assuming it: 127.0.0.1 is four octets, which is the one
-// address a Burxt program can reach without resolving a name.
+let started: Capture = os_capture_status("./comet --port " + to_string(port)
+    + " >/tmp/comet.log 2>&1 & echo $!");
+let pid: String = string_trim(started.output);
+
+// Wait for the server rather than assuming it: 127.0.0.1 is four octets, which is the one address a
+// Burxt program can reach without resolving a name.
 let mutable up: Bool = false;
 let mutable tries: Int = 0;
 while tries < 60 && !up {
-    match http_get(127, 0, 0, 1, control_port, "127.0.0.1", "/languages") {
+    match http_get(127, 0, 0, 1, port, "127.0.0.1", "/api/status") {
         Ok(reply) => { up = reply.status == 200; }
         Error(why) => { up = false; }
     }
     if !up {
-        let waited: Capture = os_capture_status("sleep 0.1");
+        let waited: Bool = os_sleep(100);
     }
     tries += 1;
 }
 if !up {
-    let k1: Capture = os_capture_status("kill " + control_pid + " " + page_pid + " 2>/dev/null");
-    // **Show the log rather than name the file.** The cause is one line long and it was already
-    // written down; making somebody go and find it is how a symptom gets mistaken for a diagnosis.
-    print_error("comet: the control plane never answered on " + to_string(control_port) + ":");
-    if file_exists("/tmp/comet-control.log") {
-        print_error("  " + string_trim(file_read("/tmp/comet-control.log")));
+    let killed: Capture = os_capture_status("kill " + pid + " 2>/dev/null");
+    // **Show the log rather than name the file.** The cause is one line long and already written down.
+    print_error("comet: the server never answered on " + to_string(port) + ":");
+    if file_exists("/tmp/comet.log") {
+        print_error("  " + string_trim(file_read("/tmp/comet.log")));
     }
-    print_error("  a port in use is the usual reason — pass them: `burxt run app.bx -- <page> <control>`");
+    print_error("  a port in use is the usual reason — pass another: `burxt run app.bx -- <port>`");
     exit(1);
 }
 
-// **Provisioned here, because a playground that greets you with 409 is not a playground.** A first build
-// takes minutes; every one after is cached, so this is slow once and instant afterwards.
-let listing: Capture = os_capture_status("ls environments/*.json 2>/dev/null");
-let declarations: [String] = string_lines(listing.output);
-let mutable e: Int = 0;
-while e < len(declarations) {
-    let path: String = string_trim(declarations[e]);
-    if len(path) > 0 {
-        let slash: Int = string_rfind(path, "/");
-        let dot: Int = string_rfind(path, ".");
-        let id: String = substring(path, slash + 1, dot - slash - 1);
-        if file_exists("state/" + id + ".json") {
-            print("  " + id + ": ready");
-        } else {
-            print("  " + id + ": provisioning (first time takes a few minutes)");
-            let made: Capture = os_capture_status("curl -s -X POST http://127.0.0.1:"
-                + to_string(control_port) + "/provision -d '\{\"env\":\"" + id + "\"\}'");
-            if string_find(made.output, "reference") < 0 {
-                print("  " + id + ": FAILED — " + string_trim(made.output));
-            } else {
-                print("  " + id + ": ready");
-            }
-        }
-    }
-    e += 1;
-}
-
 print("");
-// The bare URL, because the page finds the control plane on localhost by itself. Printing the long
-// form taught people to paste something they never need.
-print("  ➜  open   http://localhost:" + to_string(page_port));
+print("  ➜  open   http://localhost:" + to_string(port));
 print("");
-print("  a BMX showcase   http://localhost:" + to_string(page_port) + "/?mode=bmx");
-print("  a Burxt one      http://localhost:" + to_string(page_port)
-    + "/?mode=burxt&source=print(%22hello%22)%3B");
-print("");
-print("  control plane    http://localhost:" + to_string(control_port) + "/languages");
-print("  logs             /tmp/comet-control.log  /tmp/comet-page.log");
+print("  log      /tmp/comet.log");
 print("");
 print("Press Enter to stop.");
 
@@ -156,5 +115,5 @@ match os_read_line() {
     None => { }
     Some(line) => { }
 }
-let stopped: Capture = os_capture_status("kill " + control_pid + " " + page_pid + " 2>/dev/null");
+let stopped: Capture = os_capture_status("kill " + pid + " 2>/dev/null");
 print("stopped.");

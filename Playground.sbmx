@@ -1,272 +1,1667 @@
 ===bx
 use "std/string.bx";
 use "std/json.bx";
+use "./ui/highlight.bx";
+use "./ui/marks.bx";
+use "./ui/wire.bx";
+use "./ui/samples.bx";
+use "./ui/mine.bx";
 
-// comet's own interface, and it is a star component — which is the point. The playground that shows
-// star off is written in star, so every awkwardness in the framework is one we feel first.
+// comet's interface: one star component, and nothing else.
 //
-// **The component knows nothing about languages, sandboxes or HTTP.** It asks `/run/<mode>` and something
-// outside answers with a JSON envelope. That indirection is the whole extension point: a language added
-// by somebody who has never seen this file answers the same way.
+// **There is no JavaScript of comet's own.** The page runs star's published driver, unmodified, and
+// everything comet does is decided here: what a keystroke changes, when a check is sent, how a reply
+// becomes squiggles, what is kept in this browser, what an agent's edit does to the screen. Where the
+// driver cannot do something (the clipboard, a file's bytes, the caret, a modifier key), comet does
+// without it and says so, rather than reaching around star. The list of those is in the report, as
+// star features.
+//
+// The tags below are the component's own numbers for "what this reply is". A tag that carries a
+// revision (a check, a debounce tick) lets a stale reply recognise itself and be dropped.
+
 class Model {
-    source: String,
-    // The line numbers beside the editor, computed here rather than drawn by script: the component knows
-    // the source, so it knows how many lines there are, and a gutter that is part of the render cannot
-    // drift out of step with the text it counts.
-    gutter: String,
-    mode: String,
+    lang: String,
+    src_burxt: String,
+    src_bmx: String,
+    src_star: String,
     bindings: String,
-    // What the program printed, and what it produced. Two panes because they are two things: a console
-    // is a transcript and a preview is a result, and a language may give either, both or neither.
-    console: String,
+    ws: String,
+    // Every edit bumps `rev`. A check is sent 250 ms after the LAST edit: the debounce is a timer whose
+    // tag carries `rev`, so a newer keystroke replaces it rather than adding a second.
+    rev: Int,
+    dirty: Bool,
+    checking: Bool,
+    diags: [Diag],
+    check_ms: Int,
+    check_note: String,
+    // `idle`, `starting`, `running`, `done`, `stopped`, `failed`.
+    run: String,
+    run_id: String,
+    run_lang: String,
+    stdout: String,
+    stderr: String,
+    exit: Int,
+    timed_out: Bool,
+    run_ms: Int,
+    run_note: String,
+    // BMX renders as you type; its last good page stays up while the document has an error.
+    live_id: String,
+    html: String,
+    html_stale: Bool,
     preview: String,
-    // `idle`, `running`, or a verdict like `exit 0 · 41ms`. One string because the view only ever shows
-    // it, and a status nobody branches on does not need to be an enum.
-    status: String,
-    running: Bool,
+    pane: String,
+    bottom: String,
+    mtab: String,
+    sheet: String,
+    theme: String,
+    assets: [Asset],
+    agent: Bool,
+    agent_seen: Bool,
+    agent_note: String,
+    events_next: Int,
+    notice: String,
+    notice_n: Int,
+    // The first tick asks for what this browser kept; `loaded` is when it has arrived. Nothing is
+    // written back before then, or a fresh default would overwrite a saved session.
+    booted: Bool,
+    loaded: Bool,
+    // The editor's width in pixels, set by releasing the splitter; 0 is the default proportion.
+    split: Int,
+    resizing: Bool,
+    // The line a clicked problem points at, lit until the next edit.
+    hit: Int,
+    mine: [Mine],
+    mine_next: Int,
+    name_draft: String,
+    renaming: String,
+    rename_draft: String,
+    // What is open, by name, so "Save as sample" can suggest it.
+    opened: String,
+    // False until the visitor has seen the samples once: a first visit opens on them.
+    welcomed: Bool,
 }
 
 enum Msg {
     Edited(String),
-    Chose(String),
     Bound(String),
-    Ran,
-    Stopped,
-    Cleared,
+    Lang(String),
+    Run,
+    Stop,
+    Pane(String),
+    Bottom(String),
+    MTab(String),
+    Sheet(String),
+    Close,
+    Sample(String),
+    OpenMine(String),
+    SaveAs,
+    NameText(String),
+    SaveNamed,
+    RenameStart(String),
+    RenameText(String),
+    RenameDone,
+    RenameCancel,
+    DeleteMine(String),
+    Problem(String),
+    Insert(String),
+    Theme,
+    Disconnect,
+    Clear,
+    ResizeStart,
+    ResizeEnd(String),
+    Dropped,
 }
 
-pure function gutter_for(source: String) -> String allocates {
-    let mutable out: String = "1";
-    let mutable n: Int = 2;
-    let mutable i: Int = 0;
-    while i < len(source) {
-        if byte_at(source, i) == 10 {
-            // A trailing newline does not open a line anybody can type on, so the last one is skipped.
-            if i + 1 < len(source) {
-                out = out + "\n" + to_string(n);
-                n += 1;
-            }
-        }
-        i += 1;
-    }
+// ---- tags ----------------------------------------------------------------------------------------
+
+pure function t_ws_new() -> Int { return 1; }
+pure function t_ws() -> Int { return 2; }
+pure function t_run_started() -> Int { return 4; }
+pure function t_run_tick() -> Int { return 5; }
+pure function t_run_state() -> Int { return 6; }
+pure function t_events_tick() -> Int { return 7; }
+pure function t_events() -> Int { return 8; }
+pure function t_live_started() -> Int { return 10; }
+pure function t_live_state() -> Int { return 11; }
+pure function t_escape() -> Int { return 20; }
+pure function t_boot() -> Int { return 30; }
+pure function t_loaded() -> Int { return 31; }
+pure function t_check(rev: Int) -> Int { return 1000000 + rev; }
+pure function t_debounce(rev: Int) -> Int { return 2000000 + rev; }
+pure function t_notice(n: Int) -> Int { return 3000000 + n; }
+
+// Where this browser keeps comet's state. One key, so a save is one write and can never be half done.
+pure function saved_key() -> String { return "comet.v2"; }
+
+// The public address an agent connects to. **A constant because a star component cannot ask the page
+// where it is served from**: that is a star gap, on the list. Change it here when deploying elsewhere.
+pure function site_origin() -> String { return "https://play.burxt-lang.org"; }
+
+// ---- reading the model ---------------------------------------------------------------------------
+
+pure function source_of(m: Model) -> String {
+    if m.lang == "bmx" { return m.src_bmx; }
+    if m.lang == "star" { return m.src_star; }
+    return m.src_burxt;
+}
+
+pure function with_source(m: Model, lang: String, text: String) -> Model {
+    let mutable n: Model = m;
+    if lang == "bmx" { n.src_bmx = text; }
+    else if lang == "star" { n.src_star = text; }
+    else { n.src_burxt = text; }
+    return n;
+}
+
+pure function lang_label(lang: String) -> String {
+    if lang == "bmx" { return "BMX"; }
+    if lang == "star" { return "star"; }
+    return "Burxt";
+}
+
+pure function known_lang(lang: String) -> Bool {
+    return lang == "burxt" || lang == "bmx" || lang == "star";
+}
+
+pure function file_name(lang: String) -> String {
+    if lang == "bmx" { return "document.bmx"; }
+    if lang == "star" { return "Component.sbmx"; }
+    return "main.bx";
+}
+
+pure function default_pane(lang: String) -> String {
+    if lang == "burxt" { return "output"; }
+    return "preview";
+}
+
+pure function busy(m: Model) -> Bool {
+    return m.run == "starting" || m.run == "running";
+}
+
+pure function errors(m: Model) -> Int { return count_sev(m.diags, "error"); }
+pure function warnings(m: Model) -> Int { return count_sev(m.diags, "warning"); }
+
+pure function samples_of(lang: String) -> [Sample] allocates {
+    let mutable out: [Sample] = [];
+    let all: [Sample] = all_samples();
+    for s in all { if s.lang == lang { let a: Int = push(out, s); } }
     return out;
+}
+
+pure function first_sample(lang: String) -> Sample allocates {
+    let all: [Sample] = all_samples();
+    for s in all { if s.lang == lang { return s; } }
+    return all[0];
+}
+
+pure function sample_named(id: String) -> Option<Sample> allocates {
+    let all: [Sample] = all_samples();
+    for s in all { if s.id == id { return Option.Some(s); } }
+    return Option.None;
+}
+
+// The picture sample points at the first image in the workspace, so it shows the visitor's own
+// picture the moment it runs.
+pure function sample_source(s: Sample, m: Model) -> String allocates {
+    if !string_contains(s.source, "src=ASSET") { return s.source; }
+    let mutable url: String = "/w/" + m.ws + "/assets/photo.png";
+    if len(m.assets) > 0 { url = m.assets[0].url; }
+    return string_replace(s.source, "src=ASSET", "src=" + url);
+}
+
+pure function sample_heading(s: Sample) -> String allocates {
+    return to_string(s.level) + " · " + s.title;
+}
+
+// What clicking an asset adds to the code, in the language being written.
+pure function asset_reference(m: Model, a: Asset) -> String allocates {
+    if m.lang == "burxt" { return "\"/work/assets/" + a.name + "\""; }
+    if m.lang == "bmx" { return "[" + a.name + "](" + a.url + ")"; }
+    return ":img: src=" + a.url + " alt=\"" + a.name + "\" :!img:";
+}
+
+pure function mcp_url(m: Model) -> String allocates {
+    return site_origin() + "/mcp/" + m.ws;
+}
+
+pure function mcp_command(m: Model) -> String allocates {
+    return "claude mcp add --transport http comet " + mcp_url(m);
+}
+
+pure function mcp_json(m: Model) -> String allocates {
+    return "\{\n  \"mcpServers\": \{\n    \"comet\": \{\n      \"type\": \"http\",\n      \"url\": \""
+        + mcp_url(m) + "\"\n    \}\n  \}\n\}";
+}
+
+// ---- the next state ------------------------------------------------------------------------------
+
+pure function edited(m: Model) -> Model {
+    let mutable n: Model = m;
+    n.rev = m.rev + 1;
+    n.dirty = true;
+    n.hit = 0;
+    return n;
+}
+
+pure function cleared_run(m: Model) -> Model allocates {
+    let mutable n: Model = m;
+    n.run = "idle";
+    n.run_id = "";
+    n.stdout = "";
+    n.stderr = "";
+    n.exit = 0 - 1;
+    n.timed_out = false;
+    n.run_ms = 0;
+    n.run_note = "";
+    n.preview = "";
+    n.html = "";
+    n.html_stale = false;
+    return n;
+}
+
+pure function noticed(m: Model, text: String) -> Model allocates {
+    let mutable n: Model = m;
+    n.notice = text;
+    n.notice_n = m.notice_n + 1;
+    return n;
+}
+
+pure function switched(m: Model, lang: String) -> Model allocates {
+    let mutable n: Model = cleared_run(edited(m));
+    n.lang = lang;
+    n.diags = [];
+    n.check_note = "";
+    n.pane = default_pane(lang);
+    n.agent_note = "";
+    n.opened = "";
+    return n;
+}
+
+// Code arriving from a sample, saved or built in: the language switches, the run is cleared.
+pure function opened_code(m: Model, lang: String, source: String, values: String, name: String) -> Model allocates {
+    let mutable n: Model = switched(m, lang);
+    if m.lang == lang { n = cleared_run(edited(m)); n.diags = []; n.agent_note = ""; }
+    n = with_source(n, lang, source);
+    if lang == "bmx" { n.bindings = values; }
+    n.opened = name;
+    n.sheet = "";
+    n.renaming = "";
+    n.mtab = "code";
+    n.welcomed = true;
+    return n;
+}
+
+pure function diag_at(m: Model, key: String) -> Option<Diag> {
+    let i: Int = string_to_int(key, 0 - 1);
+    if i < 0 || i >= len(m.diags) { return Option.None; }
+    return Option.Some(m.diags[i]);
+}
+
+pure function asset_named(m: Model, name: String) -> Option<Asset> {
+    for a in m.assets { if a.name == name { return Option.Some(a); } }
+    return Option.None;
+}
+
+// "412,300" → 412: the x of a pointer event's value.
+pure function pointer_x(value: String) -> Int allocates {
+    let at: Int = string_find(value, ",");
+    if at <= 0 { return 0 - 1; }
+    return string_to_int(substring(value, 0, at), 0 - 1);
 }
 
 pure function update(msg: Msg, m: Model) -> Model allocates {
     match msg {
         Edited(text) => {
-            return Model { source: text, gutter: gutter_for(text), mode: m.mode,
-                bindings: m.bindings, console: m.console, preview: m.preview,
-                status: m.status, running: m.running };
-        }
-        Chose(id) => {
-            // A different language is a different answer, so the panes are cleared rather than left
-            // showing the last language's output under a new tab.
-            return Model { source: m.source, gutter: m.gutter, mode: id, bindings: m.bindings,
-                console: "", preview: "", status: "idle", running: false };
+            let mutable n: Model = edited(with_source(m, m.lang, text));
+            n.agent_note = "";
+            return n;
         }
         Bound(text) => {
-            return Model { source: m.source, gutter: m.gutter, mode: m.mode, bindings: text,
-                console: m.console, preview: m.preview, status: m.status, running: m.running };
+            let mutable n: Model = edited(m);
+            n.bindings = text;
+            return n;
         }
-        Ran => {
-            return Model { source: m.source, gutter: m.gutter, mode: m.mode, bindings: m.bindings,
-                console: m.console, preview: m.preview, status: "running…", running: true };
+        Lang(lang) => {
+            if lang == m.lang || !known_lang(lang) { return m; }
+            return switched(m, lang);
         }
-        Stopped => {
-            return Model { source: m.source, gutter: m.gutter, mode: m.mode, bindings: m.bindings,
-                console: m.console, preview: m.preview, status: "stopped", running: false };
+        Run => {
+            if m.lang == "bmx" {
+                let mutable n: Model = m;
+                n.dirty = false;
+                n.checking = true;
+                n.mtab = "result";
+                return n;
+            }
+            if busy(m) { return m; }
+            let mutable n: Model = cleared_run(m);
+            n.run = "starting";
+            n.run_lang = m.lang;
+            n.pane = default_pane(m.lang);
+            n.mtab = "result";
+            return n;
         }
-        Cleared => {
-            return Model { source: m.source, gutter: m.gutter, mode: m.mode, bindings: m.bindings,
-                console: "", preview: "", status: "idle", running: false };
+        Stop => {
+            if !busy(m) { return m; }
+            let mutable n: Model = m;
+            n.run = "stopped";
+            return n;
+        }
+        Pane(p) => { let mutable n: Model = m; n.pane = p; return n; }
+        Bottom(b) => { let mutable n: Model = m; n.bottom = b; return n; }
+        MTab(t) => { let mutable n: Model = m; n.mtab = t; return n; }
+        Sheet(s) => {
+            let mutable n: Model = m;
+            if m.sheet == s { n.sheet = ""; } else { n.sheet = s; }
+            if s == "agent" { n.agent = true; }
+            n.renaming = "";
+            return n;
+        }
+        Close => {
+            let mutable n: Model = m;
+            n.sheet = "";
+            n.renaming = "";
+            n.welcomed = true;
+            return n;
+        }
+        Sample(id) => {
+            match sample_named(id) {
+                None => { return m; }
+                Some(s) => { return opened_code(m, s.lang, sample_source(s, m), s.values, ""); }
+            }
+        }
+        OpenMine(id) => {
+            match mine_named(m.mine, id) {
+                None => { return m; }
+                Some(s) => {
+                    if !known_lang(s.lang) { return m; }
+                    return opened_code(m, s.lang, s.source, s.values, s.name);
+                }
+            }
+        }
+        SaveAs => {
+            let mutable n: Model = m;
+            n.sheet = "save";
+            n.name_draft = m.opened;
+            n.renaming = "";
+            return n;
+        }
+        NameText(text) => { let mutable n: Model = m; n.name_draft = text; return n; }
+        SaveNamed => {
+            let name: String = tidy_name(m.name_draft);
+            if len(name) == 0 { return noticed(m, "Give your sample a name first."); }
+            let mutable n: Model = m;
+            let mutable list: [Mine] = m.mine;
+            let a: Int = push(list, Mine { id: "m" + to_string(m.mine_next), lang: m.lang, name: name,
+                source: source_of(m), values: m.bindings });
+            n.mine = list;
+            n.mine_next = m.mine_next + 1;
+            n.sheet = "";
+            n.opened = name;
+            n.name_draft = "";
+            return noticed(n, "Saved “" + name + "” in My samples, in this browser.");
+        }
+        RenameStart(id) => {
+            match mine_named(m.mine, id) {
+                None => { return m; }
+                Some(s) => {
+                    let mutable n: Model = m;
+                    n.renaming = id;
+                    n.rename_draft = s.name;
+                    return n;
+                }
+            }
+        }
+        RenameText(text) => { let mutable n: Model = m; n.rename_draft = text; return n; }
+        RenameDone => {
+            let name: String = tidy_name(m.rename_draft);
+            if len(name) == 0 { return noticed(m, "A sample needs a name. Type one, or press Escape to keep the old one."); }
+            let mutable n: Model = m;
+            // The sample that is open keeps its new name in the file bar too.
+            match mine_named(m.mine, m.renaming) {
+                None => { }
+                Some(old) => { if old.name == m.opened { n.opened = name; } }
+            }
+            n.mine = mine_renamed(m.mine, m.renaming, name);
+            n.renaming = "";
+            return n;
+        }
+        RenameCancel => { let mutable n: Model = m; n.renaming = ""; return n; }
+        DeleteMine(id) => {
+            match mine_named(m.mine, id) {
+                None => { return m; }
+                Some(s) => {
+                    let mutable n: Model = m;
+                    n.mine = mine_without(m.mine, id);
+                    n.renaming = "";
+                    return noticed(n, "Deleted “" + s.name + "”.");
+                }
+            }
+        }
+        Problem(key) => {
+            match diag_at(m, key) {
+                None => { return m; }
+                Some(d) => {
+                    let mutable n: Model = m;
+                    n.hit = d.line;
+                    n.mtab = "code";
+                    return n;
+                }
+            }
+        }
+        Insert(name) => {
+            match asset_named(m, name) {
+                None => { return m; }
+                Some(a) => {
+                    let mutable text: String = source_of(m);
+                    if len(text) > 0 && !string_ends_with(text, "\n") { text = text + "\n"; }
+                    let mutable n: Model = edited(with_source(m, m.lang, text + asset_reference(m, a) + "\n"));
+                    n.mtab = "code";
+                    return noticed(n, "Added " + name + " at the end of your code.");
+                }
+            }
+        }
+        Theme => {
+            let mutable n: Model = m;
+            if m.theme == "system" { n.theme = "light"; }
+            else if m.theme == "light" { n.theme = "dark"; }
+            else { n.theme = "system"; }
+            return n;
+        }
+        Disconnect => {
+            let mutable n: Model = m;
+            n.agent = false;
+            n.agent_seen = false;
+            n.sheet = "";
+            return noticed(n, "Stopped listening for your agent.");
+        }
+        Clear => {
+            let mutable n: Model = m;
+            n.stdout = "";
+            n.stderr = "";
+            n.run_note = "";
+            n.exit = 0 - 1;
+            if !busy(m) { n.run = "idle"; }
+            return n;
+        }
+        ResizeStart => { let mutable n: Model = m; n.resizing = true; return n; }
+        ResizeEnd(value) => {
+            let mutable n: Model = m;
+            n.resizing = false;
+            let x: Int = pointer_x(value);
+            // The page's left padding is 12 px; the far limit is CSS's, which knows the window's width.
+            if x > 0 {
+                n.split = x - 12;
+                if n.split < 300 { n.split = 300; }
+            }
+            return n;
+        }
+        Dropped => {
+            let mutable n: Model = m;
+            n.bottom = "assets";
+            n.mtab = "problems";
+            return noticed(n, "comet can't take a dropped file yet. Ask your connected agent to add the image, then click it in Assets.");
         }
     }
 }
 
-// **Tag 1 is an answer, tag 2 is the scope being accepted, tag 3 is a stop.** A tag is how a handler
-// tells replies apart, and it is why this component needs no knowledge of what answered.
-pure function commands(msg: Msg, m: Model) -> [StarCmd] allocates {
+// ---- what is kept in this browser ----------------------------------------------------------------
+
+pure function saved_text(m: Model) -> String allocates {
+    let mutable f: [Field] = [];
+    let a: Int = push(f, json_field("lang", json_text(m.lang)));
+    let b: Int = push(f, json_field("src_burxt", json_text(m.src_burxt)));
+    let c: Int = push(f, json_field("src_bmx", json_text(m.src_bmx)));
+    let d: Int = push(f, json_field("src_star", json_text(m.src_star)));
+    let e: Int = push(f, json_field("bindings", json_text(m.bindings)));
+    let g: Int = push(f, json_field("ws", json_text(m.ws)));
+    let h: Int = push(f, json_field("theme", json_text(m.theme)));
+    let i: Int = push(f, json_field("agent", json_truth(m.agent)));
+    let j: Int = push(f, json_field("mine", mine_json(m.mine)));
+    let k: Int = push(f, json_field("mine_next", json_int(m.mine_next)));
+    let l: Int = push(f, json_field("split", json_int(m.split)));
+    let o: Int = push(f, json_field("opened", json_text(m.opened)));
+    let p: Int = push(f, json_field("welcomed", json_truth(m.welcomed)));
+    return json_render(json_object(f));
+}
+
+// What this browser kept, laid over the defaults. Nothing kept is a first visit: the samples open.
+function with_saved(m: Model, text: String) -> Model allocates {
+    let mutable n: Model = m;
+    n.loaded = true;
+    match json_parse(text) {
+        Error(e) => {
+            n.sheet = "samples";
+            return n;
+        }
+        Ok(v) => {
+            let lang: String = jtext(v, "lang");
+            if known_lang(lang) { n.lang = lang; n.pane = default_pane(lang); }
+            if jhas(v, "src_burxt") { n.src_burxt = string_replace(jtext(v, "src_burxt"), "\r", ""); }
+            if jhas(v, "src_bmx") { n.src_bmx = string_replace(jtext(v, "src_bmx"), "\r", ""); }
+            if jhas(v, "src_star") { n.src_star = string_replace(jtext(v, "src_star"), "\r", ""); }
+            if jhas(v, "bindings") { n.bindings = jtext(v, "bindings"); }
+            n.ws = jtext(v, "ws");
+            let theme: String = jtext(v, "theme");
+            if theme == "light" || theme == "dark" || theme == "system" { n.theme = theme; }
+            n.agent = jbool(v, "agent");
+            n.mine = mine_in(v, "mine");
+            n.mine_next = jint(v, "mine_next", len(n.mine) + 1);
+            n.split = jint(v, "split", 0);
+            n.opened = jtext(v, "opened");
+            n.welcomed = jbool(v, "welcomed");
+            if !n.welcomed { n.sheet = "samples"; }
+            return n;
+        }
+    }
+}
+
+function persist(m: Model, mutable out: [StarCmd]) -> Int allocates {
+    if !m.loaded { return len(out); }
+    let a: Int = push(out, StarCmd.Store(saved_key(), saved_text(m)));
+    return len(out);
+}
+
+// ---- what to go and do ---------------------------------------------------------------------------
+
+function check_now(m: Model, mutable out: [StarCmd]) -> Int allocates {
+    let body: String = request_body(m.lang, source_of(m), m.bindings, m.ws);
+    let a: Int = push(out, StarCmd.Send(t_check(m.rev), "/api/check", body));
+    if m.lang == "bmx" {
+        let b: Int = push(out, StarCmd.Send(t_live_started(), "/api/run", body));
+    }
+    return len(out);
+}
+
+function commands(msg: Msg, m: Model) -> [StarCmd] allocates {
     let mutable out: [StarCmd] = [];
     match msg {
-        Edited(text) => {
-            // The host decides whether an edit runs anything: a language answering in this page is
-            // instant and should feel live, and one that starts a sandbox should not run per keystroke.
-            let a: Int = push(out, StarCmd.Send(1, "/edit/" + m.mode, text));
-            let b: Int = push(out, StarCmd.Store("comet." + m.mode, text));
+        Edited(text) => { let a: Int = persist(m, out); }
+        Bound(text) => { let a: Int = persist(m, out); }
+        Lang(lang) => { let a: Int = persist(m, out); }
+        Run => {
+            if m.lang == "bmx" {
+                let c: Int = check_now(m, out);
+            } else if m.run == "starting" {
+                let body: String = request_body(m.lang, source_of(m), m.bindings, m.ws);
+                let a: Int = push(out, StarCmd.Send(t_run_started(), "/api/run", body));
+            }
         }
-        Chose(id) => {
-            let c: Int = push(out, StarCmd.Send(1, "/edit/" + id, m.source));
+        Stop => {
+            let a: Int = push(out, StarCmd.Cancel(t_run_started()));
+            let b: Int = push(out, StarCmd.Cancel(t_run_state()));
         }
-        Bound(text) => {
-            let d: Int = push(out, StarCmd.Send(2, "/bind/" + m.mode, text));
-            let e: Int = push(out, StarCmd.Send(1, "/edit/" + m.mode, m.source));
+        Pane(p) => { }
+        Bottom(b) => {
+            // The agent adds images through MCP, so the list is asked for again whenever it is looked at.
+            if b == "assets" && len(m.ws) > 0 {
+                let a: Int = push(out, StarCmd.Fetch(t_ws(), "/api/workspace/" + m.ws));
+            }
         }
-        Ran => {
-            // **Deliberate, so it never debounces.** Pressing Run means run now, whatever the host
-            // would have done with an edit.
-            let f: Int = push(out, StarCmd.Send(1, "/run/" + m.mode, m.source));
+        MTab(t) => { }
+        Sheet(s) => {
+            if s == "agent" { let a: Int = persist(m, out); }
         }
-        Stopped => {
-            let g: Int = push(out, StarCmd.Send(3, "/stop/" + m.mode, ""));
+        Close => { let a: Int = persist(m, out); }
+        Sample(id) => { let a: Int = persist(m, out); }
+        OpenMine(id) => { let a: Int = persist(m, out); }
+        SaveAs => { let a: Int = push(out, StarCmd.Focus(".name-input")); }
+        NameText(text) => { }
+        SaveNamed => { let a: Int = persist(m, out); }
+        RenameStart(id) => { let a: Int = push(out, StarCmd.Focus(".rename-input")); }
+        RenameText(text) => { }
+        RenameDone => { let a: Int = persist(m, out); }
+        RenameCancel => { }
+        DeleteMine(id) => { let a: Int = persist(m, out); }
+        Problem(key) => {
+            // The caret cannot be placed from a component (a star gap); the line is lit instead and the
+            // editor takes the focus, so the next keystroke is in the code.
+            let a: Int = push(out, StarCmd.Focus(".ed"));
         }
-        Cleared => { }
+        Insert(name) => { let a: Int = persist(m, out); }
+        Theme => { let a: Int = persist(m, out); }
+        Disconnect => { let a: Int = persist(m, out); }
+        Clear => { }
+        ResizeStart => { }
+        ResizeEnd(value) => { let a: Int = persist(m, out); }
+        Dropped => { }
     }
     return out;
 }
 
-pure function text_at(value: Json, name: String) -> String {
-    match json_at(value, name) {
-        None => { return ""; }
-        Some(found) => {
-            match json_as_text(found) {
-                None => { return ""; }
-                Some(s) => { return s; }
-            }
+// After a reply: the follow-up requests a reply makes necessary.
+function after(tag: Int, m: Model) -> [StarCmd] allocates {
+    let mutable out: [StarCmd] = [];
+    if tag == t_boot() {
+        let a: Int = push(out, StarCmd.Load(t_loaded(), saved_key()));
+    }
+    if tag == t_loaded() {
+        if len(m.ws) == 0 {
+            let b: Int = push(out, StarCmd.Send(t_ws_new(), "/api/workspace", "\{\}"));
+        } else {
+            let c: Int = push(out, StarCmd.Fetch(t_ws(), "/api/workspace/" + m.ws));
         }
     }
+    if tag == t_debounce(m.rev) && m.checking {
+        let d: Int = check_now(m, out);
+    }
+    if tag == t_ws_new() && len(m.ws) > 0 {
+        let e: Int = persist(m, out);
+    }
+    if tag == t_ws() && len(m.ws) == 0 {
+        // The workspace expired; make a new one rather than leaving the agent with nowhere to write.
+        let g: Int = push(out, StarCmd.Send(t_ws_new(), "/api/workspace", "\{\}"));
+    }
+    if (tag == t_run_started() || tag == t_run_tick()) && m.run == "running" && len(m.run_id) > 0 {
+        let h: Int = push(out, StarCmd.Fetch(t_run_state(), "/api/run/" + m.run_id));
+    }
+    if tag == t_live_started() && len(m.live_id) > 0 {
+        let i: Int = push(out, StarCmd.Fetch(t_live_state(), "/api/run/" + m.live_id));
+    }
+    if tag == t_events_tick() && len(m.ws) > 0 {
+        let mutable from: Int = m.events_next;
+        if from < 0 { from = 0; }
+        let j: Int = push(out, StarCmd.Fetch(t_events(), "/api/workspace/" + m.ws + "/events?after="
+            + to_string(from)));
+    }
+    if tag == t_events() && m.agent_seen {
+        let k: Int = persist(m, out);
+    }
+    return out;
+}
+
+// ---- what to keep listening to -------------------------------------------------------------------
+
+pure function watch(m: Model) -> [StarWatch] allocates {
+    let mutable out: [StarWatch] = [];
+    // The first frame cannot issue commands, so a one-millisecond tick is what starts the session:
+    // it arrives, asks for what this browser kept, and stops being asked for.
+    if !m.booted {
+        let z: Int = push(out, StarWatch.Every(t_boot(), 1));
+    }
+    if m.dirty && m.loaded {
+        let a: Int = push(out, StarWatch.Every(t_debounce(m.rev), 250));
+    }
+    if m.run == "running" {
+        let b: Int = push(out, StarWatch.Every(t_run_tick(), 400));
+    }
+    if m.agent && len(m.ws) > 0 {
+        let c: Int = push(out, StarWatch.Every(t_events_tick(), 1500));
+    }
+    if len(m.notice) > 0 {
+        let d: Int = push(out, StarWatch.Every(t_notice(m.notice_n), 3200));
+    }
+    if len(m.sheet) > 0 || m.resizing {
+        let e: Int = push(out, StarWatch.Key(t_escape(), "Escape"));
+    }
+    return out;
+}
+
+// ---- what came back ------------------------------------------------------------------------------
+
+pure function offline_text() -> String {
+    return "Can't reach the comet server. Your work is saved in this browser. Try again in a moment.";
+}
+
+// A reply's `error`, or a sentence for an empty or unreadable reply.
+function failure_of(value: String) -> String allocates {
+    if len(string_trim(value)) == 0 { return offline_text(); }
+    match json_parse(value) {
+        Error(e) => { return "The server answered with something comet could not read."; }
+        Ok(v) => { return jtext(v, "error"); }
+    }
+}
+
+function with_run(m: Model, r: Json) -> Model allocates {
+    let mutable n: Model = m;
+    n.stdout = jtext(r, "stdout");
+    n.stderr = jtext(r, "stderr");
+    n.exit = jint(r, "exit", 0 - 1);
+    n.timed_out = jbool(r, "timed_out");
+    n.run_ms = jint(r, "ms", 0);
+    n.preview = jtext(r, "preview");
+    if jhas(r, "diagnostics") {
+        let ds: [Diag] = diags_in(r, "diagnostics");
+        if len(ds) > 0 || jbool(r, "done") { n.diags = ds; }
+    }
+    if jbool(r, "done") { n.run = "done"; }
+    if m.lang == "star" && n.run == "done" && len(n.preview) == 0 { n.pane = "output"; }
+    return n;
 }
 
 function arrived(tag: Int, value: String, m: Model) -> Model allocates {
-    if tag != 1 {
+    if tag == t_boot() {
+        let mutable n: Model = m;
+        n.booted = true;
+        return n;
+    }
+    if tag == t_loaded() {
+        return edited(with_saved(m, value));
+    }
+    if tag == t_debounce(m.rev) {
+        let mutable n: Model = m;
+        n.dirty = false;
+        n.checking = true;
+        return n;
+    }
+    if tag >= 2000000 && tag < 3000000 {
         return m;
     }
-    // **The envelope is JSON because one string cannot carry four answers.** A console, a rendered
-    // result, an exit code and a duration are different things, and a playground that folded them into
-    // one pane is the playground this replaced.
-    match json_parse(value) {
-        Error(bad) => {
-            return Model { source: m.source, gutter: m.gutter, mode: m.mode, bindings: m.bindings,
-                console: value, preview: "", status: "answered", running: false };
+    if tag >= 3000000 {
+        if tag == t_notice(m.notice_n) {
+            let mutable n: Model = m;
+            n.notice = "";
+            return n;
         }
-        Ok(parsed) => {
-            let kind: String = text_at(parsed, "kind");
-            let body: String = text_at(parsed, "body");
-            let status: String = text_at(parsed, "status");
-            let mutable console: String = body;
-            let mutable preview: String = "";
-            if kind == "html" {
-                // A rendered result goes to the preview pane and the console says so rather than
-                // repeating the markup at somebody.
-                preview = body;
-                console = "";
+        return m;
+    }
+    if tag >= 1000000 {
+        // A check. Only the newest edit's answer is shown.
+        if tag != t_check(m.rev) { return m; }
+        let mutable n: Model = m;
+        n.checking = false;
+        match json_parse(value) {
+            Error(e) => { n.check_note = failure_of(value); }
+            Ok(v) => {
+                if jhas(v, "error") {
+                    n.check_note = jtext(v, "error");
+                } else {
+                    n.check_note = "";
+                    n.diags = diags_in(v, "diagnostics");
+                    n.check_ms = jint(v, "ms", 0);
+                }
             }
-            return Model { source: m.source, gutter: m.gutter, mode: m.mode, bindings: m.bindings,
-                console: console, preview: preview, status: status, running: false };
+        }
+        return n;
+    }
+    if tag == t_escape() {
+        let mutable n: Model = m;
+        if len(m.renaming) > 0 { n.renaming = ""; return n; }
+        n.sheet = "";
+        n.resizing = false;
+        n.welcomed = true;
+        return n;
+    }
+    if tag == t_ws_new() {
+        match json_parse(value) {
+            Error(e) => { return noticed(m, failure_of(value)); }
+            Ok(v) => {
+                let id: String = jtext(v, "id");
+                if len(id) == 0 { return noticed(m, failure_of(value)); }
+                let mutable n: Model = m;
+                n.ws = id;
+                n.events_next = 0;
+                n.assets = [];
+                return n;
+            }
         }
     }
+    if tag == t_ws() {
+        match json_parse(value) {
+            Error(e) => { return m; }
+            Ok(v) => {
+                if jhas(v, "error") {
+                    let mutable gone: Model = m;
+                    if string_contains(value, "workspace") { gone.ws = ""; }
+                    return gone;
+                }
+                let mutable n: Model = m;
+                n.assets = assets_in(v, "assets");
+                if m.events_next < 0 { n.events_next = jint(v, "events", 0); }
+                return n;
+            }
+        }
+    }
+    if tag == t_run_started() {
+        if m.run != "starting" { return m; }
+        let mutable n: Model = m;
+        match json_parse(value) {
+            Error(e) => { n.run = "failed"; n.run_note = failure_of(value); }
+            Ok(v) => {
+                let id: String = jtext(v, "run");
+                if len(id) == 0 {
+                    n.run = "failed";
+                    n.run_note = failure_of(value);
+                } else {
+                    n.run = "running";
+                    n.run_id = id;
+                }
+            }
+        }
+        return n;
+    }
+    if tag == t_run_state() {
+        if m.run != "running" { return m; }
+        match json_parse(value) {
+            Error(e) => { return m; }
+            Ok(v) => {
+                if jhas(v, "error") {
+                    let mutable n: Model = m;
+                    n.run = "failed";
+                    n.run_note = jtext(v, "error");
+                    return n;
+                }
+                return with_run(m, v);
+            }
+        }
+    }
+    if tag == t_live_started() {
+        let mutable n: Model = m;
+        match json_parse(value) {
+            Error(e) => { n.live_id = ""; }
+            Ok(v) => {
+                n.live_id = jtext(v, "run");
+                if len(n.live_id) == 0 { n.run_note = failure_of(value); } else { n.run_note = ""; }
+            }
+        }
+        return n;
+    }
+    if tag == t_live_state() {
+        if m.lang != "bmx" { return m; }
+        match json_parse(value) {
+            Error(e) => { return m; }
+            Ok(v) => {
+                let mutable n: Model = m;
+                let html: String = jtext(v, "html");
+                let ds: [Diag] = diags_in(v, "diagnostics");
+                if len(ds) == 0 && jbool(v, "done") && !jhas(v, "error") {
+                    n.html = html;
+                    n.html_stale = false;
+                } else {
+                    n.html_stale = true;
+                }
+                return n;
+            }
+        }
+    }
+    if tag == t_events() {
+        match json_parse(value) {
+            Error(e) => { return m; }
+            Ok(v) => {
+                let mutable n: Model = m;
+                n.events_next = jint(v, "next", m.events_next);
+                let events: [Json] = jlist(v, "events");
+                for ev in events {
+                    if jtext(ev, "by") == "agent" {
+                        n.agent_seen = true;
+                        let kind: String = jtext(ev, "kind");
+                        let lang: String = jtext(ev, "lang");
+                        let source: String = string_replace(jtext(ev, "source"), "\r", "");
+                        if known_lang(lang) {
+                            if lang != n.lang { n = switched(n, lang); }
+                            if len(source) > 0 && source != source_of(n) {
+                                n = edited(with_source(n, lang, source));
+                                n.opened = "";
+                            }
+                            match jobject(ev, "result") {
+                                None => { }
+                                Some(r) => {
+                                    if kind == "check" {
+                                        n.diags = diags_in(r, "diagnostics");
+                                        n.check_ms = jint(r, "ms", n.check_ms);
+                                    }
+                                    if kind == "run" {
+                                        n.run = "running";
+                                        n.run_lang = lang;
+                                        n = with_run(n, r);
+                                        if lang == "bmx" { n.html = jtext(r, "html"); n.html_stale = false; }
+                                        n.pane = default_pane(lang);
+                                    }
+                                }
+                            }
+                            n.agent_note = "Your agent ran this " + lang_label(lang);
+                            if kind == "check" { n.agent_note = "Your agent checked this " + lang_label(lang); }
+                            if kind == "edit" { n.agent_note = "Your agent edited this " + lang_label(lang); }
+                        }
+                    }
+                }
+                return n;
+            }
+        }
+    }
+    return m;
 }
+
+// ---- the state, as text the driver holds between events -------------------------------------------
 
 pure function to_text(m: Model) -> String allocates {
     let mutable f: [Field] = [];
-    let a: Int = push(f, json_field("source", json_text(m.source)));
-    let b: Int = push(f, json_field("mode", json_text(m.mode)));
-    let c: Int = push(f, json_field("bindings", json_text(m.bindings)));
-    let d: Int = push(f, json_field("console", json_text(m.console)));
-    let e: Int = push(f, json_field("preview", json_text(m.preview)));
-    let g: Int = push(f, json_field("status", json_text(m.status)));
+    let a1: Int = push(f, json_field("lang", json_text(m.lang)));
+    let a2: Int = push(f, json_field("src_burxt", json_text(m.src_burxt)));
+    let a3: Int = push(f, json_field("src_bmx", json_text(m.src_bmx)));
+    let a4: Int = push(f, json_field("src_star", json_text(m.src_star)));
+    let a5: Int = push(f, json_field("bindings", json_text(m.bindings)));
+    let a6: Int = push(f, json_field("ws", json_text(m.ws)));
+    let a8: Int = push(f, json_field("rev", json_int(m.rev)));
+    let a9: Int = push(f, json_field("dirty", json_truth(m.dirty)));
+    let b1: Int = push(f, json_field("checking", json_truth(m.checking)));
+    let b2: Int = push(f, json_field("diags", diags_json(m.diags)));
+    let b3: Int = push(f, json_field("check_ms", json_int(m.check_ms)));
+    let b4: Int = push(f, json_field("check_note", json_text(m.check_note)));
+    let b5: Int = push(f, json_field("run", json_text(m.run)));
+    let b6: Int = push(f, json_field("run_id", json_text(m.run_id)));
+    let b7: Int = push(f, json_field("run_lang", json_text(m.run_lang)));
+    let b8: Int = push(f, json_field("stdout", json_text(m.stdout)));
+    let b9: Int = push(f, json_field("stderr", json_text(m.stderr)));
+    let c1: Int = push(f, json_field("exit", json_int(m.exit)));
+    let c2: Int = push(f, json_field("timed_out", json_truth(m.timed_out)));
+    let c3: Int = push(f, json_field("run_ms", json_int(m.run_ms)));
+    let c4: Int = push(f, json_field("run_note", json_text(m.run_note)));
+    let c5: Int = push(f, json_field("live_id", json_text(m.live_id)));
+    let c6: Int = push(f, json_field("html", json_text(m.html)));
+    let c7: Int = push(f, json_field("html_stale", json_truth(m.html_stale)));
+    let c8: Int = push(f, json_field("preview", json_text(m.preview)));
+    let c9: Int = push(f, json_field("pane", json_text(m.pane)));
+    let d1: Int = push(f, json_field("bottom", json_text(m.bottom)));
+    let d2: Int = push(f, json_field("mtab", json_text(m.mtab)));
+    let d3: Int = push(f, json_field("sheet", json_text(m.sheet)));
+    let d4: Int = push(f, json_field("theme", json_text(m.theme)));
+    let d5: Int = push(f, json_field("assets", assets_json(m.assets)));
+    let d6: Int = push(f, json_field("agent", json_truth(m.agent)));
+    let d7: Int = push(f, json_field("agent_seen", json_truth(m.agent_seen)));
+    let d8: Int = push(f, json_field("agent_note", json_text(m.agent_note)));
+    let d9: Int = push(f, json_field("events_next", json_int(m.events_next)));
+    let e3: Int = push(f, json_field("notice", json_text(m.notice)));
+    let e4: Int = push(f, json_field("notice_n", json_int(m.notice_n)));
+    let e5: Int = push(f, json_field("booted", json_truth(m.booted)));
+    let e6: Int = push(f, json_field("loaded", json_truth(m.loaded)));
+    let e7: Int = push(f, json_field("split", json_int(m.split)));
+    let e8: Int = push(f, json_field("resizing", json_truth(m.resizing)));
+    let e9: Int = push(f, json_field("hit", json_int(m.hit)));
+    let f1: Int = push(f, json_field("mine", mine_json(m.mine)));
+    let f2: Int = push(f, json_field("mine_next", json_int(m.mine_next)));
+    let f3: Int = push(f, json_field("name_draft", json_text(m.name_draft)));
+    let f4: Int = push(f, json_field("renaming", json_text(m.renaming)));
+    let f5: Int = push(f, json_field("rename_draft", json_text(m.rename_draft)));
+    let f6: Int = push(f, json_field("opened", json_text(m.opened)));
+    let f7: Int = push(f, json_field("welcomed", json_truth(m.welcomed)));
     return json_render(json_object(f));
 }
 
-// **`from_text` FALLS BACK rather than failing**, which is what lets a host mount this with `{}` and
-// still get a usable page.
+pure function or_default(text: String, fallback: String) -> String {
+    if len(text) == 0 { return fallback; }
+    return text;
+}
+
+// **Falls back rather than failing.** The driver mounts this with `{}`, and every field has an answer:
+// the level-1 sample in each language, the system appearance, no workspace yet.
 function from_text(text: String) -> Model allocates {
-    let mutable source: String = "";
-    let mutable mode: String = "bmx";
-    let mutable bindings: String = "";
-    let mutable console: String = "";
-    let mutable preview: String = "";
-    let mutable status: String = "idle";
+    let mutable v: Json = json_null();
     match json_parse(text) {
         Error(e) => { }
-        Ok(v) => {
-            source = text_at(v, "source");
-            let m: String = text_at(v, "mode");
-            if len(m) > 0 { mode = m; }
-            bindings = text_at(v, "bindings");
-            console = text_at(v, "console");
-            preview = text_at(v, "preview");
-            let s: String = text_at(v, "status");
-            if len(s) > 0 { status = s; }
-        }
+        Ok(parsed) => { v = parsed; }
     }
-    return Model { source: source, gutter: gutter_for(source), mode: mode, bindings: bindings,
-        console: console, preview: preview, status: status, running: false };
+    let mutable lang: String = jtext(v, "lang");
+    if !known_lang(lang) { lang = "burxt"; }
+    return Model {
+        lang: lang,
+        src_burxt: or_default(jtext(v, "src_burxt"), first_sample("burxt").source),
+        src_bmx: or_default(jtext(v, "src_bmx"), first_sample("bmx").source),
+        src_star: or_default(jtext(v, "src_star"), first_sample("star").source),
+        bindings: jtext(v, "bindings"),
+        ws: jtext(v, "ws"),
+        rev: jint(v, "rev", 0),
+        dirty: jbool(v, "dirty"),
+        checking: jbool(v, "checking"),
+        diags: diags_in(v, "diags"),
+        check_ms: jint(v, "check_ms", 0),
+        check_note: jtext(v, "check_note"),
+        run: or_default(jtext(v, "run"), "idle"),
+        run_id: jtext(v, "run_id"),
+        run_lang: jtext(v, "run_lang"),
+        stdout: jtext(v, "stdout"),
+        stderr: jtext(v, "stderr"),
+        exit: jint(v, "exit", 0 - 1),
+        timed_out: jbool(v, "timed_out"),
+        run_ms: jint(v, "run_ms", 0),
+        run_note: jtext(v, "run_note"),
+        live_id: jtext(v, "live_id"),
+        html: jtext(v, "html"),
+        html_stale: jbool(v, "html_stale"),
+        preview: jtext(v, "preview"),
+        pane: or_default(jtext(v, "pane"), default_pane(lang)),
+        bottom: or_default(jtext(v, "bottom"), "problems"),
+        mtab: or_default(jtext(v, "mtab"), "code"),
+        sheet: jtext(v, "sheet"),
+        theme: or_default(jtext(v, "theme"), "system"),
+        assets: assets_in(v, "assets"),
+        agent: jbool(v, "agent"),
+        agent_seen: jbool(v, "agent_seen"),
+        agent_note: jtext(v, "agent_note"),
+        events_next: jint(v, "events_next", 0 - 1),
+        notice: jtext(v, "notice"),
+        notice_n: jint(v, "notice_n", 0),
+        booted: jbool(v, "booted"),
+        loaded: jbool(v, "loaded"),
+        split: jint(v, "split", 0),
+        resizing: jbool(v, "resizing"),
+        hit: jint(v, "hit", 0),
+        mine: mine_in(v, "mine"),
+        mine_next: jint(v, "mine_next", 1),
+        name_draft: jtext(v, "name_draft"),
+        renaming: jtext(v, "renaming"),
+        rename_draft: jtext(v, "rename_draft"),
+        opened: jtext(v, "opened"),
+        welcomed: jbool(v, "welcomed"),
+    };
+}
+
+// ---- view helpers --------------------------------------------------------------------------------
+
+pure function on(yes: Bool, base: String) -> String allocates {
+    if yes { return base + " on"; }
+    return base;
+}
+
+pure function digits(m: Model) -> String allocates {
+    let lines: Int = string_count(source_of(m), "\n") + 1;
+    let mutable d: Int = len(to_string(lines));
+    if d < 2 { d = 2; }
+    return to_string(d);
+}
+
+pure function row_class(m: Model, n: Int) -> String {
+    if m.hit > 0 && n == m.hit { return "r hit"; }
+    return "r";
+}
+
+// **The leading newline is deliberate.** An HTML parser drops ONE newline straight after `<textarea>`,
+// so code that begins with a blank line would lose it on every paint, and the reconciler would then
+// write the shortened text back over what the person typed. Giving the parser a newline to drop keeps
+// the code exact, in Burxt, without touching the driver.
+pure function field_text(text: String) -> String allocates {
+    return "\n" + text;
+}
+
+class Problem {
+    key: String,
+    cls: String,
+    msg: String,
+    where: String,
+}
+
+pure function problems(m: Model) -> [Problem] allocates {
+    let mutable out: [Problem] = [];
+    let mutable i: Int = 0;
+    for d in m.diags {
+        let a: Int = push(out, Problem { key: to_string(i), cls: "prob " + d.sev, msg: d.msg,
+            where: "Ln " + to_string(d.line) + ", Col " + to_string(d.col) });
+        i += 1;
+    }
+    return out;
+}
+
+pure function problem_tab(m: Model) -> String allocates {
+    let n: Int = len(m.diags);
+    if n == 0 { return "Problems"; }
+    return "Problems · " + to_string(n);
+}
+
+pure function assets_tab(m: Model) -> String allocates {
+    if len(m.assets) == 0 { return "Assets"; }
+    return "Assets · " + to_string(len(m.assets));
+}
+
+pure function check_label(m: Model) -> String allocates {
+    if len(m.check_note) > 0 { return "Offline"; }
+    if m.checking || m.dirty { return "Checking…"; }
+    let e: Int = errors(m);
+    let w: Int = warnings(m);
+    if e == 0 && w == 0 { return "No problems"; }
+    if e > 0 && w > 0 { return plural(e, "error", "errors") + ", " + plural(w, "warning", "warnings"); }
+    if e > 0 { return plural(e, "error", "errors"); }
+    return plural(w, "warning", "warnings");
+}
+
+pure function check_class(m: Model) -> String allocates {
+    if len(m.check_note) > 0 { return "stat offline"; }
+    if m.checking || m.dirty { return "stat busy"; }
+    if errors(m) > 0 { return "stat bad"; }
+    if warnings(m) > 0 { return "stat warn"; }
+    return "stat good";
+}
+
+pure function check_time(m: Model) -> String allocates {
+    if m.check_ms <= 0 || m.checking || m.dirty { return ""; }
+    return "checked in " + ms_label(m.check_ms);
+}
+
+pure function run_label(m: Model) -> String allocates {
+    if m.lang == "bmx" { return "Live"; }
+    if m.run == "starting" { return "Starting…"; }
+    if m.run == "running" { return "Running…"; }
+    if m.run == "stopped" { return "Stopped"; }
+    if m.run == "failed" { return "Run failed"; }
+    if m.run == "done" {
+        if m.timed_out { return "Timed out after " + ms_label(m.run_ms); }
+        if m.lang == "star" { return "Built in " + ms_label(m.run_ms); }
+        return "Ran in " + ms_label(m.run_ms) + " · exit " + to_string(m.exit);
+    }
+    return "Not run yet";
+}
+
+pure function run_class(m: Model) -> String allocates {
+    if busy(m) { return "stat busy"; }
+    if m.run == "failed" || m.timed_out || (m.run == "done" && m.exit > 0) { return "stat bad"; }
+    if m.run == "done" { return "stat good"; }
+    return "stat idle";
+}
+
+pure function theme_label(m: Model) -> String {
+    if m.theme == "light" { return "Appearance: light"; }
+    if m.theme == "dark" { return "Appearance: dark"; }
+    return "Appearance: automatic";
+}
+
+pure function agent_label(m: Model) -> String {
+    if m.agent_seen { return "Agent connected"; }
+    if m.agent { return "Waiting for agent"; }
+    return "Connect agent";
+}
+
+pure function agent_class(m: Model) -> String {
+    if m.agent_seen { return "btn agent live"; }
+    if m.agent { return "btn agent wait"; }
+    return "btn agent";
+}
+
+pure function exit_line(m: Model) -> String allocates {
+    if m.timed_out { return "Stopped after " + ms_label(m.run_ms) + ": the program hit the time limit. Look for a loop that never ends, or do less work per run."; }
+    if m.exit == 0 { return "Exited normally · " + ms_label(m.run_ms); }
+    if m.exit > 0 { return "Exited with code " + to_string(m.exit) + " · " + ms_label(m.run_ms); }
+    return "";
+}
+
+pure function exit_class(m: Model) -> String {
+    if m.timed_out || m.exit > 0 { return "exit bad"; }
+    return "exit good";
+}
+
+// A finished run whose diagnostics hold an error never got as far as running.
+pure function refused_to_build(m: Model) -> Bool {
+    return m.run == "done" && count_sev(m.diags, "error") > 0 && len(m.stdout) == 0;
+}
+
+pure function refusal_line(m: Model) -> String allocates {
+    let n: Int = count_sev(m.diags, "error");
+    return "The compiler found " + plural(n, "error", "errors") + ". Fix what Problems lists — click one to jump to it — and run again.";
+}
+
+pure function output_empty(m: Model) -> Bool {
+    return m.run == "done" && len(m.stdout) == 0 && len(m.stderr) == 0;
+}
+
+// The BMX page, in a document of its own with readable defaults — the iframe has no stylesheet of ours.
+pure function preview_doc(html: String) -> String allocates {
+    return "<!doctype html><html><head><meta charset=\"utf-8\"><base target=\"_blank\"><style>"
+        + "body\{font:16px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif;color:#1d1d1f;"
+        + "max-width:40rem;margin:2rem auto;padding:0 1.5rem;-webkit-font-smoothing:antialiased\}"
+        + "h1,h2,h3\{line-height:1.2;letter-spacing:-.015em\}h1\{font-size:2rem\}"
+        + "a\{color:#0071e3\}code\{font:.9em ui-monospace,'SF Mono',Menlo,monospace;background:#f5f5f7;"
+        + "padding:.1em .35em;border-radius:6px\}pre\{background:#f5f5f7;padding:1rem;border-radius:12px;overflow:auto\}"
+        + "blockquote\{margin:0;padding-left:1rem;border-left:3px solid #d2d2d7;color:#6e6e73\}"
+        + "img\{max-width:100%;border-radius:12px\}li\{margin:.2rem 0\}"
+        + "</style></head><body>" + html + "</body></html>";
+}
+
+pure function has_preview(m: Model) -> Bool {
+    if m.lang == "bmx" { return len(m.html) > 0; }
+    return len(m.preview) > 0;
+}
+
+pure function sheet_open(m: Model) -> Bool { return len(m.sheet) > 0; }
+
+// The page's state that CSS needs, as classes on the root: theme, language, phone tab.
+pure function app_class(m: Model) -> String allocates {
+    let mutable c: String = "app theme-" + m.theme + " lang-" + m.lang + " mtab-" + m.mtab;
+    if len(m.sheet) > 0 { c = c + " has-sheet"; }
+    if m.resizing { c = c + " resizing"; }
+    return c;
+}
+
+pure function work_style(m: Model) -> String allocates {
+    if m.split <= 0 { return ""; }
+    return "--split: " + to_string(m.split) + "px";
+}
+
+pure function mine_count(m: Model, lang: String) -> Int allocates {
+    return len(mine_of(m.mine, lang));
+}
+
+pure function filebar_name(m: Model) -> String allocates {
+    if len(m.opened) > 0 { return file_name(m.lang) + "  ·  " + m.opened; }
+    return file_name(m.lang);
 }
 ===
 
 :props: model: Model
 :!props:
 
-:div: class="comet card shadow-sm"
+:div: class={{ app_class(model) }}
 
-:div: class="comet-bar card-header d-flex align-items-center gap-2 flex-wrap"
-:div: class="btn-group btn-group-sm" role=group
-:button: class="comet-tab btn btn-outline-secondary" aria-pressed={{ model.mode == "bmx" }} on:click=Msg.Chose("bmx")
-bmx
-:!button:
-:button: class="comet-tab btn btn-outline-secondary" aria-pressed={{ model.mode == "sbmx" }} on:click=Msg.Chose("sbmx")
-sbmx
-:!button:
-:button: class="comet-tab btn btn-outline-secondary" aria-pressed={{ model.mode == "burxt" }} on:click=Msg.Chose("burxt")
-burxt
-:!button:
-:!div:
-:button: class="comet-run btn btn-sm btn-primary" on:click=Msg.Ran
-Run
-:!button:
-:button: class="comet-stop btn btn-sm btn-outline-danger" on:click=Msg.Stopped
-Stop
-:!button:
-:span: class="comet-status badge text-body-secondary border ms-auto font-monospace"
-{{ model.status }}
-:!span:
-:!div:
+:header: class=bar
+    :div: class=brand
+        :span: class=mark aria-hidden=true child={} :!span:
+        :span: class=name child=comet :!span:
+    :!div:
+    :div: class=seg role=tablist aria-label="Language"
+        :button: class={{ on(model.lang == "burxt", "seg-btn") }} role=tab child=Burxt on:click=Msg.Lang("burxt") :!button:
+        :button: class={{ on(model.lang == "bmx", "seg-btn") }} role=tab child=BMX on:click=Msg.Lang("bmx") :!button:
+        :button: class={{ on(model.lang == "star", "seg-btn") }} role=tab child=star on:click=Msg.Lang("star") :!button:
+    :!div:
+    :div: class=tools
+        :button: class={{ on(model.sheet == "samples", "btn ghost") }} title="Samples, from simple to complex" on:click=Msg.Sheet("samples")
+            :span: class="i i-book" aria-hidden=true child={} :!span:
+            :span: class=lbl child=Samples :!span:
+        :!button:
+        :button: class={{ agent_class(model) }} title="Let your own AI agent write and run code here" on:click=Msg.Sheet("agent")
+            :span: class=dot aria-hidden=true child={} :!span:
+            :span: class=lbl child={agent_label(model)} :!span:
+        :!button:
+        :button: class="btn icon" title={{ theme_label(model) }} aria-label="Appearance" on:click=Msg.Theme
+            :span: class="i i-theme" aria-hidden=true child={} :!span:
+        :!button:
+        :if: model.lang == "bmx"
+            :span: class=live-pill title="BMX renders as you type"
+                :span: class=pulse aria-hidden=true child={} :!span:
+                :span: child=Live :!span:
+            :!span:
+        :!if:
+        :if: model.lang != "bmx" && !busy(model)
+            :button: class="btn primary run" title="Run" on:click=Msg.Run
+                :span: class="i i-play" aria-hidden=true child={} :!span:
+                :span: class=lbl child=Run :!span:
+            :!button:
+        :!if:
+        :if: busy(model)
+            :button: class="btn stop" title="Stop waiting for this run" on:click=Msg.Stop
+                :span: class=spinner aria-hidden=true child={} :!span:
+                :span: class=lbl child=Stop :!span:
+            :!button:
+        :!if:
+    :!div:
+:!header:
 
-:div: class="comet-body card-body"
+:main: class=work style={{ work_style(model) }} on:drop=Msg.Dropped
+    :section: class=left aria-label="Editor"
+        :div: class=filebar
+            :span: class=file child={filebar_name(model)} :!span:
+            :if: len(model.agent_note) > 0
+                :span: class=agent-chip child={model.agent_note} :!span:
+            :!if:
+            :span: class=grow child={} :!span:
+            :button: class="btn ghost small" title="Keep this code under My samples, in this browser" on:click=Msg.SaveAs
+                :span: class="i i-save" aria-hidden=true child={} :!span:
+                :span: class=lbl child="Save as sample" :!span:
+            :!button:
+        :!div:
+        :div: class=scroller
+            :div: class={{ "stack d" + digits(model) }}
+                :pre: class=hl aria-hidden=true
+                    :for: row in editor_rows(model.lang, source_of(model), model.diags) key to_string(row.n)
+                        :div: class={{ row_class(model, row.n) }}
+                            :span: class={{ "gn " + row.mark }} title={{ line_note(model.diags, row.n) }} child={to_string(row.n)} :!span:
+                            :div: class=cx
+                                :for: p in row.pieces key p.key
+                                    :span: class={{ p.cls }} child={p.text} :!span:
+                                :!for:
+                            :!div:
+                        :!div:
+                    :!for:
+                :!pre:
+                :textarea: class=ed spellcheck=false autocomplete=off autocapitalize=off aria-label="Code editor" child={field_text(source_of(model))} on:input=Msg.Edited(value)
+                :!textarea:
+            :!div:
+        :!div:
+        :div: class=dock
+            :div: class=dock-tabs role=tablist
+                :button: class={{ on(model.bottom == "problems", "tab") }} role=tab child={problem_tab(model)} on:click=Msg.Bottom("problems") :!button:
+                :button: class={{ on(model.bottom == "assets", "tab") }} role=tab child={assets_tab(model)} on:click=Msg.Bottom("assets") :!button:
+            :!div:
+            :if: model.bottom == "problems"
+                :div: class=dock-body
+                    :if: len(model.check_note) > 0
+                        :div: class="empty warn"
+                            :span: class="i i-cloud" aria-hidden=true child={} :!span:
+                            :span: child={model.check_note} :!span:
+                        :!div:
+                    :!if:
+                    :if: len(model.check_note) == 0 && len(model.diags) == 0
+                        :div: class=empty
+                            :span: class="i i-ok" aria-hidden=true child={} :!span:
+                            :span: child={"No problems. The " + lang_label(model.lang) + " compiler checks as you type."} :!span:
+                        :!div:
+                    :!if:
+                    :ul: class=probs
+                        :for: pr in problems(model) key pr.key
+                            :li:
+                                :button: class={{ pr.cls }} title="Show this line" on:click=Msg.Problem(key)
+                                    :span: class=sev aria-hidden=true child={} :!span:
+                                    :span: class=msg child={pr.msg} :!span:
+                                    :span: class=where child={pr.where} :!span:
+                                :!button:
+                            :!li:
+                        :!for:
+                    :!ul:
+                :!div:
+            :!if:
+            :if: model.bottom == "assets"
+                :div: class="dock-body assets"
+                    :div: class="asset note"
+                        :span: class="i i-image" aria-hidden=true child={} :!span:
+                        :span: class=an child="Images come from your agent" :!span:
+                        :span: class=as child="Ask it to add one. Click an image to use it in your code." :!span:
+                    :!div:
+                    :for: a in model.assets key a.name
+                        :div: class=asset
+                            :button: class=thumb title="Add to your code" on:click=Msg.Insert(key)
+                                :img: src={{ a.url }} alt={{ a.name }} loading=lazy :!img:
+                                :span: class=an child={a.name} :!span:
+                                :span: class=as child={size_label(a.bytes)} :!span:
+                            :!button:
+                        :!div:
+                    :!for:
+                :!div:
+            :!if:
+        :!div:
+    :!section:
 
-:div: class="comet-editor"
-:pre: class="comet-gutter"
-{{ model.gutter }}
-:!pre:
-:textarea: class="comet-in form-control font-monospace" spellcheck="false" on:input=Msg.Edited(value)
-{{ model.source }}
-:!textarea:
-:!div:
+    :div: class=splitter role=separator aria-orientation=vertical title="Drag to resize the editor" child={} on:pointerdown=Msg.ResizeStart :!div:
 
-:div: class="comet-side"
-:div: class="comet-panel"
-:div: class="comet-label"
-Preview
-:!div:
-:pre: class="comet-preview"
-{{ model.preview }}
-:!pre:
-:!div:
-:div: class="comet-panel"
-:div: class="comet-label"
-Values
-:!div:
-:textarea: class="comet-scope form-control font-monospace" spellcheck="false" on:input=Msg.Bound(value)
-{{ model.bindings }}
-:!textarea:
-:!div:
-:!div:
+    :section: class=right aria-label="Result"
+        :div: class=pane-tabs role=tablist
+            :if: model.lang == "burxt"
+                :button: class="tab on" role=tab child=Output on:click=Msg.Pane("output") :!button:
+            :!if:
+            :if: model.lang == "bmx"
+                :button: class={{ on(model.pane == "preview", "tab") }} role=tab child=Preview on:click=Msg.Pane("preview") :!button:
+                :button: class={{ on(model.pane == "values", "tab") }} role=tab child=Values on:click=Msg.Pane("values") :!button:
+            :!if:
+            :if: model.lang == "star"
+                :button: class={{ on(model.pane == "preview", "tab") }} role=tab child=Preview on:click=Msg.Pane("preview") :!button:
+                :button: class={{ on(model.pane == "output", "tab") }} role=tab child=Log on:click=Msg.Pane("output") :!button:
+            :!if:
+            :span: class=grow child={} :!span:
+            :if: model.lang != "bmx" && model.run != "idle"
+                :button: class="btn ghost small" child=Clear on:click=Msg.Clear :!button:
+            :!if:
+        :!div:
 
-:!div:
+        :if: model.pane == "output" || (model.lang == "burxt")
+            :div: class=console
+                :if: model.run == "idle"
+                    :div: class=hero
+                        :div: class="hero-mark i i-play" aria-hidden=true child={} :!div:
+                        :p: class=hero-title child={"Run your " + lang_label(model.lang) + " program"} :!p:
+                        :p: class=hero-sub child="Press Run. It compiles and runs in a sandbox, and what it prints appears here." :!p:
+                    :!div:
+                :!if:
+                :if: busy(model)
+                    :div: class=working
+                        :span: class=spinner aria-hidden=true child={} :!span:
+                        :span: child={"Compiling and running…"} :!span:
+                    :!div:
+                :!if:
+                :if: model.run == "failed"
+                    :div: class="notice-card bad"
+                        :p: class=nc-title child="The run didn't start" :!p:
+                        :p: child={model.run_note} :!p:
+                    :!div:
+                :!if:
+                :if: model.run == "stopped"
+                    :div: class=notice-card
+                        :p: class=nc-title child="Stopped" :!p:
+                        :p: child="comet stopped waiting. The sandbox ends the program at its own time limit." :!p:
+                    :!div:
+                :!if:
+                :if: refused_to_build(model)
+                    :div: class="notice-card bad"
+                        :p: class=nc-title child="It didn't compile, so nothing ran" :!p:
+                        :p: child={refusal_line(model)} :!p:
+                    :!div:
+                :!if:
+                :if: output_empty(model) && !refused_to_build(model)
+                    :p: class=quiet child="The program printed nothing." :!p:
+                :!if:
+                :pre: class=out child={model.stdout} :!pre:
+                :pre: class=err child={model.stderr} :!pre:
+                :if: model.run == "done" && !refused_to_build(model)
+                    :p: class={{ exit_class(model) }} child={exit_line(model)} :!p:
+                :!if:
+            :!div:
+        :!if:
 
-:div: class="comet-console-wrap card-footer"
-:div: class="comet-label d-flex align-items-center"
-:span: class="comet-console-title"
-Console
-:!span:
-:button: class="comet-clear btn btn-sm btn-link text-decoration-none ms-auto py-0" on:click=Msg.Cleared
-Clear
-:!button:
-:!div:
-:pre: class="comet-out font-monospace"
-{{ model.console }}
-:!pre:
-:!div:
+        :if: model.pane == "preview" && model.lang != "burxt"
+            :div: class=preview
+                :if: model.lang == "bmx" && len(model.html) > 0
+                    :iframe: class=frame title="Preview" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc={{ preview_doc(model.html) }} :!iframe:
+                :!if:
+                :if: model.lang == "star" && len(model.preview) > 0
+                    :iframe: class=frame title="Preview" sandbox="allow-scripts" src={{ model.preview }} :!iframe:
+                :!if:
+                :if: !has_preview(model) && !busy(model)
+                    :div: class=hero
+                        :div: class="hero-mark i i-eye" aria-hidden=true child={} :!div:
+                        :if: model.lang == "bmx"
+                            :p: class=hero-title child="Your document appears here" :!p:
+                            :p: class=hero-sub child="It renders as you type. If nothing shows, look at Problems." :!p:
+                        :!if:
+                        :if: model.lang == "star"
+                            :p: class=hero-title child="Run to see your component" :!p:
+                            :p: class=hero-sub child="Press Run. It builds to WebAssembly and opens here, live." :!p:
+                        :!if:
+                    :!div:
+                :!if:
+                :if: busy(model)
+                    :div: class="working over"
+                        :span: class=spinner aria-hidden=true child={} :!span:
+                        :span: child="Building your component…" :!span:
+                    :!div:
+                :!if:
+                :if: model.lang == "bmx" && model.html_stale && len(model.html) > 0
+                    :div: class=stale child="Showing the last version that rendered. Fix the problem to update it." :!div:
+                :!if:
+            :!div:
+        :!if:
+
+        :if: model.pane == "values" && model.lang == "bmx"
+            :div: class=values
+                :p: class=values-help child={"Each name fills the \{\{ slot \}\} of the same name. Text, numbers and true/false."} :!p:
+                :textarea: class=vals spellcheck=false aria-label="Values, as JSON" child={field_text(model.bindings)} on:input=Msg.Bound(value)
+                :!textarea:
+            :!div:
+        :!if:
+    :!section:
+:!main:
+
+:footer: class=status
+    :button: class={{ check_class(model) }} title="Show problems" on:click=Msg.Bottom("problems")
+        :span: class=sdot aria-hidden=true child={} :!span:
+        :span: child={check_label(model)} :!span:
+    :!button:
+    :span: class=faint child={check_time(model)} :!span:
+    :span: class=grow child={} :!span:
+    :if: model.lang != "bmx"
+        :span: class={{ run_class(model) }}
+            :span: class=sdot aria-hidden=true child={} :!span:
+            :span: child={run_label(model)} :!span:
+        :!span:
+    :!if:
+    :a: class=credit href="https://star.burxt-lang.org" target=_blank rel=noopener child="Built with star-burxt" :!a:
+:!footer:
+
+:nav: class=mtabs aria-label="Sections"
+    :button: class={{ on(model.mtab == "code", "mtab") }} child=Code on:click=Msg.MTab("code") :!button:
+    :button: class={{ on(model.mtab == "result", "mtab") }} child=Result on:click=Msg.MTab("result") :!button:
+    :button: class={{ on(model.mtab == "problems", "mtab") }} child={problem_tab(model)} on:click=Msg.MTab("problems") :!button:
+:!nav:
+
+:if: sheet_open(model)
+    :div: class=backdrop child={} on:click=Msg.Close :!div:
+:!if:
+
+:if: model.sheet == "samples"
+    :div: class="sheet samples" role=dialog aria-label="Samples"
+        :div: class=sheet-head
+            :h2: child=Samples :!h2:
+            :button: class="btn icon" aria-label="Close" child=× on:click=Msg.Close :!button:
+        :!div:
+        :p: class=sheet-sub child="Start at 1. Each sample teaches one thing, and the last in each language is a real small program. Opening one replaces the code in that language." :!p:
+        :div: class=ex-cols
+            :div: class=ex-col
+                :h3: child=Burxt :!h3:
+                :for: item in samples_of("burxt") key item.id
+                    :button: class=ex on:click=Msg.Sample(key)
+                        :span: class=lvl child={to_string(item.level)} :!span:
+                        :span: class=ex-text
+                            :span: class=ex-title child={item.title} :!span:
+                            :span: class=ex-blurb child={item.blurb} :!span:
+                        :!span:
+                    :!button:
+                :!for:
+                :h4: child="My samples" :!h4:
+                :if: mine_count(model, "burxt") == 0
+                    :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
+                :!if:
+                :for: item in mine_of(model.mine, "burxt") key item.id
+                    :div: class=mine-row
+                        :if: model.renaming == item.id
+                            :form: class=rename on:submit=Msg.RenameDone
+                                :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
+                                :button: class="btn small primary" type=submit child=Rename :!button:
+                            :!form:
+                        :!if:
+                        :if: model.renaming != item.id
+                            :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
+                            :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
+                            :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
+                        :!if:
+                    :!div:
+                :!for:
+            :!div:
+            :div: class=ex-col
+                :h3: child=BMX :!h3:
+                :for: item in samples_of("bmx") key item.id
+                    :button: class=ex on:click=Msg.Sample(key)
+                        :span: class=lvl child={to_string(item.level)} :!span:
+                        :span: class=ex-text
+                            :span: class=ex-title child={item.title} :!span:
+                            :span: class=ex-blurb child={item.blurb} :!span:
+                        :!span:
+                    :!button:
+                :!for:
+                :h4: child="My samples" :!h4:
+                :if: mine_count(model, "bmx") == 0
+                    :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
+                :!if:
+                :for: item in mine_of(model.mine, "bmx") key item.id
+                    :div: class=mine-row
+                        :if: model.renaming == item.id
+                            :form: class=rename on:submit=Msg.RenameDone
+                                :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
+                                :button: class="btn small primary" type=submit child=Rename :!button:
+                            :!form:
+                        :!if:
+                        :if: model.renaming != item.id
+                            :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
+                            :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
+                            :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
+                        :!if:
+                    :!div:
+                :!for:
+            :!div:
+            :div: class=ex-col
+                :h3: child=star :!h3:
+                :for: item in samples_of("star") key item.id
+                    :button: class=ex on:click=Msg.Sample(key)
+                        :span: class=lvl child={to_string(item.level)} :!span:
+                        :span: class=ex-text
+                            :span: class=ex-title child={item.title} :!span:
+                            :span: class=ex-blurb child={item.blurb} :!span:
+                        :!span:
+                    :!button:
+                :!for:
+                :h4: child="My samples" :!h4:
+                :if: mine_count(model, "star") == 0
+                    :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
+                :!if:
+                :for: item in mine_of(model.mine, "star") key item.id
+                    :div: class=mine-row
+                        :if: model.renaming == item.id
+                            :form: class=rename on:submit=Msg.RenameDone
+                                :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
+                                :button: class="btn small primary" type=submit child=Rename :!button:
+                            :!form:
+                        :!if:
+                        :if: model.renaming != item.id
+                            :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
+                            :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
+                            :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
+                        :!if:
+                    :!div:
+                :!for:
+            :!div:
+        :!div:
+        :p: class=fine child="My samples are kept in this browser only. Clearing this site's data removes them." :!p:
+    :!div:
+:!if:
+
+:if: model.sheet == "save"
+    :div: class="sheet save-sheet" role=dialog aria-label="Save as sample"
+        :div: class=sheet-head
+            :h2: child="Save as sample" :!h2:
+            :button: class="btn icon" aria-label="Close" child=× on:click=Msg.Close :!button:
+        :!div:
+        :p: class=sheet-sub child={"Keeps this " + lang_label(model.lang) + " code under My samples, so you can come back to it."} :!p:
+        :form: class=save-form on:submit=Msg.SaveNamed
+            :input: class="name-input" value={{ model.name_draft }} placeholder="Name, for example: Invoice totals" aria-label="Sample name" on:input=Msg.NameText(value) :!input:
+            :button: class="btn primary" type=submit child=Save :!button:
+        :!form:
+        :p: class=fine child="Saved in this browser only." :!p:
+    :!div:
+:!if:
+
+:if: model.sheet == "agent"
+    :div: class="sheet agent-sheet" role=dialog aria-label="Connect your agent"
+        :div: class=sheet-head
+            :h2: child="Connect your agent" :!h2:
+            :button: class="btn icon" aria-label="Close" child=× on:click=Msg.Close :!button:
+        :!div:
+        :p: class=sheet-sub child="Let Claude Code, Cursor or any MCP client write, check and run code in this playground, and add images. You watch it happen here, live. Your agent runs on your own account." :!p:
+        :div: class={{ agent_class(model) + " status-row" }}
+            :span: class=dot aria-hidden=true child={} :!span:
+            :if: model.agent_seen
+                :span: child="Connected. Your agent's work appears in the editor as it happens." :!span:
+            :!if:
+            :if: !model.agent_seen
+                :span: child="Listening… run the command below, then ask your agent to write something in comet." :!span:
+            :!if:
+        :!div:
+        :if: len(model.ws) == 0
+            :p: class="quiet" child="Setting up your workspace…" :!p:
+        :!if:
+        :if: len(model.ws) > 0
+            :h3: child="Claude Code" :!h3:
+            :pre: class=copybox child={mcp_command(model)} :!pre:
+            :h3: child="Other clients" :!h3:
+            :pre: class="copybox tall" child={mcp_json(model)} :!pre:
+            :p: class=fine child="Select the text and copy it. This address belongs to this browser's workspace: anyone holding it can write here, so give it only to your own tools." :!p:
+        :!if:
+        :div: class=sheet-foot
+            :if: model.agent
+                :button: class="btn ghost" child="Stop listening" on:click=Msg.Disconnect :!button:
+            :!if:
+            :button: class="btn primary" child=Done on:click=Msg.Close :!button:
+        :!div:
+    :!div:
+:!if:
+
+:if: model.resizing
+    :div: class=resize-cover title="Release to set the editor's width" child={} on:pointerup=Msg.ResizeEnd(value) :!div:
+:!if:
+
+:if: len(model.notice) > 0
+    :div: class=toast role=status child={model.notice} :!div:
+:!if:
 
 :!div:

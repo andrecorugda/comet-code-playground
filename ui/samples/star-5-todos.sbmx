@@ -1,0 +1,118 @@
+===bx
+use "std/string.bx";
+use "std/json.bx";
+
+class Todo { id: Int, label: String, done: Bool }
+class Model { todos: [Todo], draft: String, next: Int }
+
+enum Msg { Type(String), Add, Toggle(Int) }
+
+pure function update(msg: Msg, m: Model) -> Model allocates {
+    match msg {
+        Type(text) => { return Model { todos: m.todos, draft: text, next: m.next }; }
+        Add => {
+            if len(string_trim(m.draft)) == 0 { return m; }
+            let mutable out: [Todo] = [];
+            for t in m.todos { let a: Int = push(out, t); }
+            let b: Int = push(out, Todo { id: m.next, label: string_trim(m.draft), done: false });
+            return Model { todos: out, draft: "", next: m.next + 1 };
+        }
+        Toggle(id) => {
+            let mutable out: [Todo] = [];
+            for t in m.todos {
+                if t.id == id { let c: Int = push(out, Todo { id: t.id, label: t.label, done: !t.done }); }
+                else { let d: Int = push(out, t); }
+            }
+            return Model { todos: out, draft: m.draft, next: m.next };
+        }
+    }
+}
+
+pure function row_class(done: Bool) -> String {
+    if done { return "row done"; }
+    return "row";
+}
+
+pure function left(m: Model) -> String {
+    let mutable n: Int = 0;
+    for t in m.todos { if !t.done { n += 1; } }
+    return to_string(n) + " left";
+}
+
+// The page keeps the state between clicks as text: here, JSON.
+pure function to_text(m: Model) -> String allocates {
+    let mutable rows: [Json] = [];
+    for t in m.todos {
+        let mutable f: [Field] = [];
+        let a: Int = push(f, json_field("id", json_int(t.id)));
+        let b: Int = push(f, json_field("label", json_text(t.label)));
+        let c: Int = push(f, json_field("done", json_truth(t.done)));
+        let r: Int = push(rows, json_object(f));
+    }
+    let mutable top: [Field] = [];
+    let d: Int = push(top, json_field("todos", json_list(rows)));
+    let e: Int = push(top, json_field("draft", json_text(m.draft)));
+    return json_render(json_object(top));
+}
+
+function from_text(text: String) -> Model allocates {
+    let mutable todos: [Todo] = [];
+    let mutable draft: String = "";
+    let mutable next: Int = 1;
+    match json_parse(text) {
+        Error(e) => { }
+        Ok(v) => {
+            match json_at(v, "draft") {
+                None => { }
+                Some(d) => { match json_as_text(d) { None => { } Some(s) => { draft = s; } } }
+            }
+            match json_at(v, "todos") {
+                None => { }
+                Some(list) => {
+                    match list {
+                        List(rows) => {
+                            for row in rows {
+                                let mutable id: Int = 0;
+                                let mutable label: String = "";
+                                let mutable done: Bool = false;
+                                match json_at(row, "id") { None => { } Some(x) => { match json_as_int(x) { None => { } Some(n) => { id = n; } } } }
+                                match json_at(row, "label") { None => { } Some(x) => { match json_as_text(x) { None => { } Some(s) => { label = s; } } } }
+                                match json_at(row, "done") { None => { } Some(x) => { match json_as_truth(x) { None => { } Some(b) => { done = b; } } } }
+                                let k: Int = push(todos, Todo { id: id, label: label, done: done });
+                                if id >= next { next = id + 1; }
+                            }
+                        }
+                        Null => { } Truth(b) => { } Number(n) => { } Text(t) => { } Object(f) => { }
+                    }
+                }
+            }
+        }
+    }
+    return Model { todos: todos, draft: draft, next: next };
+}
+===
+
+===style.local
+.box { font: 15px/1.5 system-ui, sans-serif; max-width: 26rem; margin: 1.5rem auto; }
+.add { display: flex; gap: .5rem; margin-bottom: 1rem; }
+.add input { flex: 1; font: inherit; padding: .55rem .8rem; border: 1px solid #d2d2d7; border-radius: 10px; }
+.add button { font: inherit; padding: .55rem 1rem; border: 0; border-radius: 10px; background: #0071e3; color: #fff; }
+.row { display: block; width: 100%; text-align: left; font: inherit; padding: .6rem .2rem;
+       background: none; border: 0; border-top: 1px solid #e8e8ed; cursor: pointer; }
+.done { color: #86868b; text-decoration: line-through; }
+.left { color: #6e6e73; font-size: .85rem; margin-top: .75rem; }
+===
+
+:props: model: Model
+:!props:
+
+:div: class=box
+    :form: class=add on:submit=Msg.Add
+        :input: placeholder="What needs doing?" value={{ model.draft }} on:input=Msg.Type(value) :!input:
+        :button: child=Add on:click=Msg.Add :!button:
+    :!form:
+    :for: todo in model.todos key to_string(todo.id)
+        :button: class={{ row_class(todo.done) }} child={todo.label} on:click=Msg.Toggle(string_to_int(key, 0)) :!button:
+    :!for:
+    :p: class=left child={left(model)} :!p:
+:!div:

@@ -1,0 +1,48 @@
+// A small program: one month of spending, grouped and checked against
+// a budget. Classes, an enum, a list, exact money and a contract,
+// working together.
+
+enum Category { Rent, Food, Travel }
+
+class Expense { what: String, category: Category, amount: Decimal<2> }
+
+pure function label(c: Category) -> String {
+    match c {
+        Rent   => { return "rent  "; }
+        Food   => { return "food  "; }
+        Travel => { return "travel"; }
+    }
+}
+
+pure function total_for(items: [Expense], wanted: Category) -> Decimal<2> {
+    let mutable sum: Decimal<2> = $0.00;
+    for e in items {
+        if label(e.category) == label(wanted) { sum = sum + e.amount; }
+    }
+    return sum;
+}
+
+// Spending more than is left is refused when it happens, not noticed later.
+pure function spend(left: Decimal<2>, amount: Decimal<2>) -> Decimal<2>
+    requires amount <= left
+{
+    return left - amount;
+}
+
+let month: [Expense] = [
+    Expense { what: "Flat",       category: Category.Rent,   amount: $950.00 },
+    Expense { what: "Groceries",  category: Category.Food,   amount: $212.40 },
+    Expense { what: "Train pass", category: Category.Travel, amount: $89.90 },
+    Expense { what: "Dinner out", category: Category.Food,   amount: $46.75 },
+];
+
+let categories: [Category] = [Category.Rent, Category.Food, Category.Travel];
+let mutable left: Decimal<2> = $1500.00;
+for c in categories {
+    let spent: Decimal<2> = total_for(month, c);
+    left = spend(left, spent);
+    print(label(c) + "  " + to_string(spent));
+}
+print("left    " + to_string(left));
+
+// Try it: make the budget $1200.00 and run it again.

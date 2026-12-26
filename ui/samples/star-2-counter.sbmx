@@ -1,0 +1,37 @@
+===bx
+use "std/string.bx";
+
+class Model { count: Int }
+
+enum Msg { Up, Down, Reset }
+
+pure function update(msg: Msg, m: Model) -> Model {
+    match msg {
+        Up    => { return Model { count: m.count + 1 }; }
+        Down  => { return Model { count: m.count - 1 }; }
+        Reset => { return Model { count: 0 }; }
+    }
+}
+
+// The page keeps the state between clicks as text.
+pure function to_text(m: Model) -> String allocates { return to_string(m.count); }
+function from_text(text: String) -> Model { return Model { count: string_to_int(text, 0) }; }
+===
+
+===style.local
+.card { font: 15px/1.5 system-ui, sans-serif; text-align: center; padding: 2rem; }
+.count { font-size: 4rem; font-weight: 600; margin: .5rem 0 1rem; }
+button { font: inherit; padding: .5rem 1.1rem; margin: 0 .2rem; border-radius: 999px;
+         border: 1px solid #d2d2d7; background: #fff; cursor: pointer; }
+button.go { background: #0071e3; border-color: #0071e3; color: #fff; }
+===
+
+:props: model: Model
+:!props:
+
+:div: class=card
+    :div: class=count child={to_string(model.count)} :!div:
+    :button: child=− on:click=Msg.Down :!button:
+    :button: class=go child=+ on:click=Msg.Up :!button:
+    :button: child=Reset on:click=Msg.Reset :!button:
+:!div:

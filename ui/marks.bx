@@ -1,0 +1,236 @@
+use "std/string.bx";
+use "./highlight.bx";
+
+// What the overlay draws: each line of the source as a row of pieces, every piece one colour and at
+// most one diagnostic. A diagnostic's range is cut into the colour runs it crosses, so a squiggle can
+// start halfway through a word and end two tokens later without moving a single character.
+//
+// Diagnostics arrive 1-based, in CHARACTERS, end exclusive — measured against `burxt check --json`,
+// whose `column` counts a two-byte `é` as one. The lexer works in bytes, so a column is walked into a
+// byte offset here, once, and nothing downstream has to know the difference.
+
+class Diag {
+    sev: String,
+    msg: String,
+    line: Int,
+    col: Int,
+    end_line: Int,
+    end_col: Int,
+}
+
+class Piece {
+    key: String,
+    text: String,
+    cls: String,
+    msg: String,
+}
+
+class Row {
+    n: Int,
+    pieces: [Piece],
+    mark: String,
+}
+
+class Cut {
+    start: Int,
+    end: Int,
+    sev: String,
+    msg: String,
+}
+
+// The byte where 1-based character column `col` starts, or the line's length when it is past the end.
+pure function byte_of_col(line: String, col: Int) -> Int {
+    let n: Int = len(line);
+    let mutable i: Int = 0;
+    let mutable seen: Int = 1;
+    while i < n && seen < col {
+        i += 1;
+        // Skip UTF-8 continuation bytes, so one character is one step.
+        while i < n && byte_at(line, i) >= 128 && byte_at(line, i) < 192 { i += 1; }
+        seen += 1;
+    }
+    return i;
+}
+
+// The source split on newlines, keeping a final empty line — a textarea shows one, so the overlay must.
+pure function source_lines(source: String) -> [String] allocates {
+    let mutable out: [String] = [];
+    let mutable start: Int = 0;
+    let mutable i: Int = 0;
+    let n: Int = len(source);
+    while i < n {
+        if byte_at(source, i) == 10 {
+            let mutable end: Int = i;
+            // A CR before the newline is not a character the visitor can see.
+            if end > start && byte_at(source, end - 1) == 13 { end -= 1; }
+            let a: Int = push(out, substring(source, start, end - start));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let b: Int = push(out, substring(source, start, n - start));
+    return out;
+}
+
+// The part of each diagnostic that falls on line `ln`, in bytes.
+pure function cuts_on(diags: [Diag], ln: Int, text: String) -> [Cut] allocates {
+    let mutable out: [Cut] = [];
+    let n: Int = len(text);
+    for d in diags {
+        let mutable last: Int = d.end_line;
+        if last < d.line { last = d.line; }
+        if ln >= d.line && ln <= last {
+            let mutable s: Int = 0;
+            let mutable e: Int = n;
+            if ln == d.line { s = byte_of_col(text, d.col); }
+            if ln == last {
+                e = byte_of_col(text, d.end_col);
+                if last == d.line && d.end_col <= d.col { e = s; }
+            }
+            if e <= s {
+                // An empty range still has to be seen: widen it to the character under it, or mark
+                // the end of the line when it points past the last character.
+                if s < n {
+                    e = s + 1;
+                    while e < n && byte_at(text, e) >= 128 && byte_at(text, e) < 192 { e += 1; }
+                } else {
+                    s = n;
+                    e = n;
+                }
+            }
+            let c: Int = push(out, Cut { start: s, end: e, sev: d.sev, msg: d.msg });
+        }
+    }
+    return out;
+}
+
+pure function sq_class(sev: String) -> String {
+    if sev == "warning" { return " sw"; }
+    return " se";
+}
+
+pure function row_of(text: String, ln: Int, runs: [Run], cuts: [Cut]) -> Row allocates {
+    let n: Int = len(text);
+    // First the colour runs, with the gaps between them filled by uncoloured runs, so the whole line
+    // is covered exactly once.
+    let mutable spans: [Run] = [];
+    let mutable at: Int = 0;
+    for r in runs {
+        let mutable s: Int = r.start;
+        if s < at { s = at; }
+        let mutable e: Int = r.end;
+        if e > n { e = n; }
+        if e > s {
+            if s > at { let g: Int = push(spans, Run { start: at, end: s, cls: "" }); }
+            // Neighbours of one colour become one run, so the overlay carries fewer spans.
+            let last: Int = len(spans) - 1;
+            if last >= 0 && spans[last].cls == r.cls && spans[last].end == s {
+                spans[last] = Run { start: spans[last].start, end: e, cls: r.cls };
+            } else {
+                let k: Int = push(spans, Run { start: s, end: e, cls: r.cls });
+            }
+            at = e;
+        }
+    }
+    if at < n { let t: Int = push(spans, Run { start: at, end: n, cls: "" }); }
+
+    // Then each run cut wherever a diagnostic starts or stops inside it.
+    let mutable pieces: [Piece] = [];
+    let mutable mark: String = "";
+    for c in cuts {
+        if c.sev == "warning" { if mark == "" { mark = "warn"; } } else { mark = "err"; }
+    }
+    for sp in spans {
+        let mutable points: [Int] = [sp.start];
+        for c in cuts {
+            if c.start > sp.start && c.start < sp.end { let p1: Int = push(points, c.start); }
+            if c.end > sp.start && c.end < sp.end { let p2: Int = push(points, c.end); }
+        }
+        let p3: Int = push(points, sp.end);
+        // Sorted by insertion: few cuts per run, so a small selection sort is plenty.
+        let mutable sorted: [Int] = [];
+        let mutable used: [Bool] = [];
+        for p in points { let u: Int = push(used, false); }
+        let mutable round: Int = 0;
+        while round < len(points) {
+            let mutable best: Int = 0 - 1;
+            let mutable j: Int = 0;
+            while j < len(points) {
+                if !used[j] && (best < 0 || points[j] < points[best]) { best = j; }
+                j += 1;
+            }
+            used[best] = true;
+            let q: Int = push(sorted, points[best]);
+            round += 1;
+        }
+        let mutable k: Int = 0;
+        while k + 1 < len(sorted) {
+            let a: Int = sorted[k];
+            let b: Int = sorted[k + 1];
+            if b > a {
+                let mutable cls: String = sp.cls;
+                let mutable msg: String = "";
+                for c in cuts {
+                    if msg == "" && c.start <= a && c.end >= b && c.end > c.start {
+                        cls = cls + sq_class(c.sev);
+                        msg = c.msg;
+                    }
+                }
+                let pk: Int = push(pieces, Piece { key: to_string(a), text: substring(text, a, b - a),
+                    cls: cls, msg: msg });
+            }
+            k += 1;
+        }
+    }
+    // A diagnostic pointing at the end of the line gets a one-space marker there. A trailing space in
+    // the overlay moves nothing, because nothing follows it.
+    for c in cuts {
+        if c.start >= n {
+            let mutable has: Bool = false;
+            for p in pieces { if p.key == "eol" { has = true; } }
+            if !has {
+                let e: Int = push(pieces, Piece { key: "eol", text: " ", cls: "eol" + sq_class(c.sev), msg: c.msg });
+            }
+        }
+    }
+    return Row { n: ln, pieces: pieces, mark: mark };
+}
+
+// Every line of the editor, coloured and marked. Called by the view on every frame — the source is the
+// only input, so the overlay cannot disagree with the textarea it sits under.
+pure function editor_rows(lang: String, source: String, diags: [Diag]) -> [Row] allocates {
+    let mutable out: [Row] = [];
+    let lines: [String] = source_lines(source);
+    let mutable state: Int = 0;
+    let mutable i: Int = 0;
+    while i < len(lines) {
+        let text: String = lines[i];
+        let lexed: Lexed = lex_line(lang, text, state);
+        state = lexed.next;
+        let r: Int = push(out, row_of(text, i + 1, lexed.runs, cuts_on(diags, i + 1, text)));
+        i += 1;
+    }
+    return out;
+}
+
+pure function count_sev(diags: [Diag], sev: String) -> Int {
+    let mutable n: Int = 0;
+    for d in diags { if d.sev == sev { n += 1; } }
+    return n;
+}
+
+// What a line number says when the pointer rests on it: every problem touching that line, one per
+// line of the tooltip. The gutter is the one part of the editor the textarea does not cover, so it is
+// where a message can be read without moving the caret.
+pure function line_note(diags: [Diag], line: Int) -> String allocates {
+    let mutable out: String = "";
+    for d in diags {
+        let mutable last: Int = d.end_line;
+        if last < d.line { last = d.line; }
+        if line >= d.line && line <= last {
+            if len(out) > 0 { out = out + "\n"; }
+            out = out + d.msg;
+        }
+    }
+    return out;
+}

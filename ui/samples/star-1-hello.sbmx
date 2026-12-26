@@ -1,0 +1,38 @@
+===bx
+// The smallest component: a model, a view that shows it, and one
+// message that changes it. The page keeps the model between events as
+// text, so a component says how to write it down and read it back.
+
+class Model { name: String }
+
+enum Msg { Greet(String) }
+
+pure function update(msg: Msg, m: Model) -> Model {
+    match msg {
+        Greet(who) => { return Model { name: who }; }
+    }
+}
+
+pure function to_text(m: Model) -> String { return m.name; }
+function from_text(text: String) -> Model {
+    if len(text) == 0 { return Model { name: "star" }; }
+    return Model { name: text };
+}
+===
+
+===style.local
+.hello { font: 17px/1.5 system-ui, sans-serif; padding: 2rem; color: #1d1d1f; }
+.hello h1 { font-size: 2.2rem; letter-spacing: -.02em; margin: 0 0 .5rem; }
+.hello button { font: inherit; padding: .45rem 1rem; border-radius: 999px; border: 1px solid #d2d2d7;
+                background: #fff; cursor: pointer; margin-right: .4rem; }
+===
+
+:props: model: Model
+:!props:
+
+:div: class=hello
+    :h1: child={"Hello, " + model.name} :!h1:
+    :p: child="The view is markup. What it shows comes from the model." :!p:
+    :button: child="Greet the world" on:click=Msg.Greet("world") :!button:
+    :button: child="Greet star" on:click=Msg.Greet("star") :!button:
+:!div:

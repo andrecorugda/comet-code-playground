@@ -1,0 +1,47 @@
+===bx
+use "std/string.bx";
+
+// The picture is the first image in your workspace's Assets. Ask your
+// connected agent to add one, or put any image address in src below.
+
+class Model { likes: Int }
+
+enum Msg { Like }
+
+pure function update(msg: Msg, m: Model) -> Model {
+    match msg {
+        Like => { return Model { likes: m.likes + 1 }; }
+    }
+}
+
+pure function label(likes: Int) -> String {
+    if likes == 1 { return "♥ 1 like"; }
+    return "♥ " + to_string(likes) + " likes";
+}
+
+pure function to_text(m: Model) -> String allocates { return to_string(m.likes); }
+function from_text(text: String) -> Model { return Model { likes: string_to_int(text, 0) }; }
+===
+
+===style.local
+.card { font: 15px/1.5 system-ui, sans-serif; width: 18rem; margin: 2rem auto; border-radius: 18px;
+        overflow: hidden; box-shadow: 0 8px 30px rgba(0,0,0,.12); background: #fff; }
+.card img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #f5f5f7; }
+.body { padding: 1rem 1.2rem 1.2rem; }
+.body h2 { margin: 0 0 .25rem; font-size: 1.15rem; }
+.body p { margin: 0 0 .9rem; color: #6e6e73; }
+.body button { font: inherit; border: 0; border-radius: 999px; padding: .45rem .95rem;
+               background: #f5f5f7; cursor: pointer; }
+===
+
+:props: model: Model
+:!props:
+
+:div: class=card
+    :img: src=ASSET alt="Your uploaded image" :!img:
+    :div: class=body
+        :h2: child="A picture worth keeping" :!h2:
+        :p: child="Served from your workspace." :!p:
+        :button: child={label(model.likes)} on:click=Msg.Like :!button:
+    :!div:
+:!div:

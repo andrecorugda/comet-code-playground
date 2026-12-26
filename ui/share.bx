@@ -1,0 +1,65 @@
+use "std/string.bx";
+use "std/encoding.bx";
+use "std/deflate.bx";
+use "std/inflate.bx";
+
+// A share link carries the program itself, so opening one needs nothing from the server and works
+// for as long as the link exists:
+//
+//     https://<host>/#lang=burxt&src=<deflated, base64url>&vals=<the same, for BMX values>
+//
+// Compressed with the standard library's own DEFLATE, because a URL is the scarce resource here and
+// source code compresses to about a third. Decoding refuses rather than traps: a link is somebody
+// else's bytes, and a truncated one must open the playground with a message, not take it down.
+
+function share_pack(text: String) -> String allocates {
+    let data: [Int] = to_bytes(text);
+    let mutable out: [Int] = [];
+    let n: Int = deflate_into(out, data);
+    return encoding_base64url_encode(out);
+}
+
+function share_unpack(code: String) -> Option<String> {
+    match encoding_base64url_decode(code) {
+        None => { return Option.None; }
+        Some(bytes) => {
+            let mutable out: [Int] = [];
+            let n: Int = inflate_into(out, bytes, 0);
+            if n < 0 {
+                return Option.None;
+            }
+            if !encoding_bytes_in_range(out) {
+                return Option.None;
+            }
+            let text: String = from_bytes(out);
+            if !is_valid_utf8(text) {
+                return Option.None;
+            }
+            return Option.Some(text);
+        }
+    }
+}
+
+// One `name=value` from a `#a=1&b=2` fragment, or the empty String.
+pure function hash_param(hash: String, name: String) -> String allocates {
+    let mutable body: String = hash;
+    if string_starts_with(body, "#") {
+        body = substring(body, 1, len(body) - 1);
+    }
+    let parts: [String] = string_split(body, "&");
+    for p in parts {
+        let at: Int = string_find(p, "=");
+        if at > 0 && substring(p, 0, at) == name {
+            return substring(p, at + 1, len(p) - at - 1);
+        }
+    }
+    return "";
+}
+
+function share_link(origin: String, lang: String, source: String, values: String) -> String allocates {
+    let mutable link: String = origin + "/#lang=" + lang + "&src=" + share_pack(source);
+    if lang == "bmx" && len(string_trim(values)) > 0 {
+        link = link + "&vals=" + share_pack(values);
+    }
+    return link;
+}

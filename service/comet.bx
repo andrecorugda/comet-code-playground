@@ -1,0 +1,984 @@
+// comet — the playground's one server: the page, the API, the previews, on one port.
+//
+//     burxt build service/comet.bx -o comet
+//     ./comet                          # http://localhost:3000, 16 workers, data in ./state
+//     ./comet --port 8080 --workers 4 --data /var/lib/comet --web web --sandboxes 4
+//     ./comet --provision              # build every environment's sandbox image, then exit
+//
+// Run it from the repository root: `environments/`, `web/` and the fetched `.burxt/` packages are read
+// relative to the working directory.
+//
+// ---- the shape --------------------------------------------------------------------------------
+//
+// **Pre-forked workers sharing one listening socket.** `http_serve` in `std/http.bx` answers one
+// request at a time and says so; a check spawns the compiler and a run waits on a container, so one
+// process would hold every visitor behind the slowest. The master listens, forks N workers that each
+// `accept` on the same socket (the kernel hands each connection to exactly one), and replaces any
+// worker that exits. Workers share nothing but the filesystem — see `store.bx` for how that is made
+// safe.
+//
+// **A worker exits after a fixed number of requests, or after one heavy request, and is replaced.**
+// Burxt releases a block's memory when nothing escapes it, and a request's work is built inside the
+// worker loop's body, so a worker stays flat across ordinary requests (measured in tests/server.bx).
+// But a released block returns its pages to the arena rather than to the kernel, so a worker's resident
+// size is its high-water mark — see HEAVY_BYTES for why a large upload or image ends the worker.
+//
+// **A worker notices its master is gone.** Burxt has no signal handlers, so a master killed by Ctrl-C
+// cannot tell its children. Instead the listening socket carries a one-second accept timeout, and a
+// worker whose parent is no longer the master exits — within a second, between requests, never in the
+// middle of one.
+//
+// **A run is answered at once and finished elsewhere.** `POST /api/run` takes a sandbox slot, writes
+// the run's directory, double-forks a process that performs the run and writes `result.json`, and
+// answers `{"run": id}`. The page polls `GET /api/run/<id>`. Double, so the run is adopted by init and
+// never left as a zombie under a worker that will not wait for it.
+use "std/files.bx";
+use "std/string.bx";
+use "std/json.bx";
+use "std/http.bx";
+use "std/net.bx";
+use "std/os.bx";
+use "lang.bx";
+use "mcp.bx";
+
+external function accept(fd: i32, address: CPointer, length: CPointer) -> CInt touches network;
+external function setsockopt(fd: i32, level: i32, name: i32, value: CPointer, length: i32) -> CInt touches network;
+external function getppid() -> CInt touches input;
+external function malloc(size: Int) -> CPointer;
+external function free(p: CPointer) -> Int;
+
+const BODY_MAX_BYTES: Int = 4194304;
+const HEAD_MAX_BYTES: Int = 65536;
+const READ_CHUNK: Int = 65536;
+const REQUESTS_PER_WORKER: Int = 1000;
+// **A worker that has moved a large body is replaced after it.** Measured: one 1 MiB upload took a
+// worker from 1.6 MB to 74 MB resident, and serving that image back took it to 94 MB — bytes cross the
+// socket and the disk as `[Int]`, eight bytes per byte, and a released region gives its pages back to
+// the arena, not to the kernel. Sixteen workers that had each served a 2 MiB image would hold gigabytes
+// for nothing. Exiting after such a request costs one fork, and the replacement starts at 1.6 MB.
+const HEAVY_BYTES: Int = 262144;
+
+const CHECKS_PER_MINUTE: Int = 120;
+const RUNS_PER_MINUTE: Int = 20;
+const UPLOADS_PER_HOUR: Int = 30;
+
+// Everything a request handler may need beyond the request: where things live, and the two sockets a
+// forked run must close so it holds neither the port nor the visitor's connection.
+class Context {
+    store: Store,
+    web: String,
+    star_driver: String,
+    slots: Int,
+    server: Int,
+    client: Int,
+    peer: String,
+}
+
+// ---- sockets ------------------------------------------------------------------------------------
+
+// `SO_RCVTIMEO` / `SO_SNDTIMEO`: a read or write on `fd` gives up after `seconds`. On a listening
+// socket the receive timeout bounds `accept`, which is what lets a worker look up between connections.
+// On a client socket it is what stops sixteen idle connections from holding every worker forever.
+function socket_timeout(fd: Int, seconds: Int, send: Bool) -> Bool touches network {
+    let mutable level: Int = 1;
+    let mutable name: Int = 20;
+    if send {
+        name = 21;
+    }
+    if net_uses_bsd_sockaddr() {
+        level = 65535;
+        name = 4102;
+        if send {
+            name = 4101;
+        }
+    }
+    // struct timeval { time_t tv_sec; suseconds_t tv_usec; } — two little-endian 64-bit values.
+    let mutable bytes: [Int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    bytes[0] = remainder(seconds, 256);
+    bytes[1] = remainder(divide_floor(seconds, 256), 256);
+    let where: CPointer = malloc(16);
+    let wrote: Int = c_bytes_to(where, bytes);
+    let set: Int = setsockopt(fd, level, name, where, 16);
+    let gone: Int = free(where);
+    return set == 0;
+}
+
+// **A connection that sends nothing must never reach a worker.** Browsers open speculative
+// preconnects and leave them idle, and an idle socket parks a pre-forked worker for as long as its read
+// timeout — sixteen of them and the server answers nobody, which is also the slowloris attack.
+// `TCP_DEFER_ACCEPT` keeps a connection in the kernel until its first data arrives, so `accept` never
+// returns one that is merely open. Linux only (IPPROTO_TCP 6, option 9); elsewhere it is skipped and
+// the per-socket read timeout is the only bound.
+function defer_accept(fd: Int, seconds: Int) -> Bool touches network {
+    if net_uses_bsd_sockaddr() {
+        return false;
+    }
+    let mutable bytes: [Int] = [0, 0, 0, 0];
+    bytes[0] = remainder(seconds, 256);
+    let where: CPointer = malloc(4);
+    let wrote: Int = c_bytes_to(where, bytes);
+    let set: Int = setsockopt(fd, 6, 9, where, 4);
+    let gone: Int = free(where);
+    return set == 0;
+}
+
+class Accepted { fd: Int, peer: String }
+
+// `accept`, keeping the peer's address that `net_accept` discards. The IPv4 address sits at bytes 4..7
+// of a `sockaddr_in` in both the Linux and the BSD layout.
+function accept_peer(server: Int) -> Accepted touches network, input {
+    let address: CPointer = malloc(16);
+    let size: CPointer = malloc(4);
+    let sixteen: [Int] = [16, 0, 0, 0];
+    let said: Int = c_bytes_to(size, sixteen);
+    let fd: Int = accept(server, address, size);
+    let mutable peer: String = "";
+    if fd >= 0 {
+        let bytes: [Int] = c_bytes_at(address, 8);
+        peer = to_string(bytes[4]) + "." + to_string(bytes[5]) + "." + to_string(bytes[6]) + "."
+            + to_string(bytes[7]);
+    }
+    let a: Int = free(address);
+    let b: Int = free(size);
+    return Accepted { fd: fd, peer: peer };
+}
+
+// ---- reading a request, with the limits applied before the bytes arrive --------------------------
+
+class Incoming { status: Int, why: String, request: HttpRequest }
+
+function empty_request() -> HttpRequest {
+    let mutable none: [HttpHeader] = [];
+    return HttpRequest { method: "", target: "", path: "", query: "", version: "", headers: none,
+        body: "" };
+}
+
+// The head until the blank line, then exactly `Content-Length` bytes of body. **A body over the limit
+// is refused from its header**, before any of it is read: answering 413 after reading 100 MB is a
+// limit on memory, not on the client. Chunks are gathered in a list and joined once, because
+// `body = body + chunk` copies the whole body per read — 48 copies of a 3 MiB upload.
+function read_request(fd: Int) -> Incoming touches network, input {
+    let mutable head: String = "";
+    let mutable done: Bool = false;
+    while !done {
+        match net_read(fd, READ_CHUNK) {
+            None => {
+                return Incoming { status: 408, why: "the request did not arrive in time", request: empty_request() };
+            }
+            Some(chunk) => {
+                if len(chunk) == 0 {
+                    return Incoming { status: 0, why: "", request: empty_request() };
+                }
+                head = head + chunk;
+                if string_contains(head, "\r\n\r\n") || string_contains(head, "\n\n") {
+                    done = true;
+                } else {
+                    if len(head) > HEAD_MAX_BYTES {
+                        return Incoming { status: 431, why: "the request's headers are over 64 KiB",
+                            request: empty_request() };
+                    }
+                }
+            }
+        }
+    }
+    match http_parse_request(head) {
+        Error(why) => { return Incoming { status: 400, why: why, request: empty_request() }; }
+        Ok(request) => {
+            let mutable want: Int = 0;
+            match http_content_length(request) {
+                Some(n) => { want = n; }
+                None => { want = 0; }
+            }
+            if want > BODY_MAX_BYTES {
+                return Incoming { status: 413, why: "the request body is over 4 MiB, which is as much as"
+                    + " this server reads", request: request };
+            }
+            if want < 0 {
+                return Incoming { status: 400, why: "a negative Content-Length", request: request };
+            }
+            if len(request.body) >= want {
+                return Incoming { status: 200, why: "", request: request };
+            }
+            let mutable chunks: [String] = [];
+            let first: Int = push(chunks, request.body);
+            let mutable have: Int = len(request.body);
+            while have < want {
+                match net_read(fd, READ_CHUNK) {
+                    None => {
+                        return Incoming { status: 408, why: "the request body did not arrive in time",
+                            request: request };
+                    }
+                    Some(chunk) => {
+                        if len(chunk) == 0 {
+                            return Incoming { status: 400, why: "the connection closed with "
+                                + to_string(have) + " of " + to_string(want) + " body bytes",
+                                request: request };
+                        }
+                        let added: Int = push(chunks, chunk);
+                        have += len(chunk);
+                    }
+                }
+            }
+            let body: String = string_join_chunks(chunks);
+            return Incoming { status: 200, why: "", request: HttpRequest {
+                method: request.method, target: request.target, path: request.path,
+                query: request.query, version: request.version, headers: request.headers,
+                body: body } };
+        }
+    }
+}
+
+// ---- answering ----------------------------------------------------------------------------------
+
+pure function respond(status: Int, content_type: String, body: String) -> HttpResponse allocates {
+    let mutable headers: [HttpHeader] = [];
+    let a: Int = push(headers, HttpHeader { name: "Content-Type", value: content_type });
+    // Every answer, the page and its assets included: a star preview runs in an opaque-origin iframe,
+    // and a module script or a wasm `fetch` from there is a CORS request.
+    let b: Int = push(headers, HttpHeader { name: "Access-Control-Allow-Origin", value: "*" });
+    return HttpResponse { status: status, headers: headers, body: body };
+}
+
+pure function json_answer(status: Int, body: String) -> HttpResponse allocates {
+    return http_with_header(respond(status, "application/json", body), "Cache-Control", "no-store");
+}
+
+pure function refusal(status: Int, why: String) -> HttpResponse allocates {
+    return json_answer(status, error_json(why));
+}
+
+// Content-Length and Connection are added here, once, so no handler can forget either.
+function send_response(fd: Int, response: HttpResponse) -> Bool touches network {
+    let r1: HttpResponse = http_with_header(response, "Content-Length", to_string(len(response.body)));
+    let r2: HttpResponse = http_with_header(r1, "Connection", "close");
+    return http_send_response(fd, r2);
+}
+
+// ---- static files ---------------------------------------------------------------------------------
+
+// serve.bx's table, plus the image types. **`application/wasm` is not optional**:
+// `WebAssembly.instantiateStreaming` refuses any other type, so a wrong header is a page that loads and
+// a module that never instantiates.
+pure function content_type(path: String) -> String {
+    if string_ends_with(path, ".html") { return "text/html; charset=utf-8"; }
+    if string_ends_with(path, ".js") { return "text/javascript; charset=utf-8"; }
+    if string_ends_with(path, ".mjs") { return "text/javascript; charset=utf-8"; }
+    if string_ends_with(path, ".css") { return "text/css; charset=utf-8"; }
+    if string_ends_with(path, ".wasm") { return "application/wasm"; }
+    if string_ends_with(path, ".json") { return "application/json"; }
+    if string_ends_with(path, ".svg") { return "image/svg+xml"; }
+    if string_ends_with(path, ".png") { return "image/png"; }
+    if string_ends_with(path, ".jpg") { return "image/jpeg"; }
+    if string_ends_with(path, ".jpeg") { return "image/jpeg"; }
+    if string_ends_with(path, ".gif") { return "image/gif"; }
+    if string_ends_with(path, ".webp") { return "image/webp"; }
+    if string_ends_with(path, ".ico") { return "image/x-icon"; }
+    if string_ends_with(path, ".txt") { return "text/plain; charset=utf-8"; }
+    return "application/octet-stream";
+}
+
+// A file's bytes as a response, or None. **`file_read_bytes`, not `file_read`**: `file_read` refuses a
+// binary file at the door, and a Burxt String carries arbitrary bytes once built from them.
+function file_response(path: String, kind: String) -> Option<HttpResponse> touches files {
+    match file_read_bytes(path) {
+        None => { return Option.None; }
+        Some(bytes) => { return Option.Some(respond(200, kind, from_bytes(bytes))); }
+    }
+}
+
+function serve_static(ctx: Context, request: HttpRequest) -> HttpResponse touches files {
+    if request.method != "GET" && request.method != "HEAD" {
+        return refusal(405, "only GET is answered here");
+    }
+    let mutable path: String = request.path;
+    if string_starts_with(path, "/") {
+        path = substring(path, 1, len(path) - 1);
+    }
+    if len(path) == 0 || string_ends_with(path, "/") {
+        path = path + "index.html";
+    }
+    // No climbing out of the served directory, and no hidden files: `.burxt/` and `.git/` are not the
+    // page.
+    if string_contains(path, "..") || string_contains(path, "/.") || string_starts_with(path, ".")
+        || string_contains(path, "\\") {
+        return refusal(403, "that path is not part of the page");
+    }
+    match file_response(ctx.web + "/" + path, content_type(path)) {
+        None => { return refusal(404, "nothing at /" + path); }
+        Some(found) => { return http_with_header(found, "Cache-Control", "no-cache"); }
+    }
+}
+
+// ---- request bodies -------------------------------------------------------------------------------
+
+class Asked {
+    ok: Bool,
+    why: String,
+    lang: String,
+    source: String,
+    bindings: String,
+    has_bindings: Bool,
+    workspace: String,
+}
+
+// `{"lang", "source", "bindings"?, "workspace"?}`. `bindings` is JSON TEXT per the contract; an object
+// is accepted too and rendered back to text, because refusing a caller for sending the JSON itself
+// instead of a string holding it would be pedantry nobody benefits from.
+function asked_of(body: String) -> Asked {
+    match json_parse(body) {
+        Error(bad) => {
+            return Asked { ok: false, why: "the body is not JSON: " + bad, lang: "", source: "",
+                bindings: "", has_bindings: false, workspace: "" };
+        }
+        Ok(value) => {
+            let lang: String = text_of(field_of(value, "lang"));
+            let source: String = text_of(field_of(value, "source"));
+            let workspace: String = text_of(field_of(value, "workspace"));
+            let mutable bindings: String = "";
+            let mutable has: Bool = false;
+            match field_of(value, "bindings") {
+                Text(s) => { bindings = s; has = true; }
+                Object(fields) => { bindings = json_render(field_of(value, "bindings")); has = true; }
+                Null => { }
+                Truth(b) => { }
+                Number(n) => { }
+                List(items) => { }
+            }
+            if !language_ok(lang) {
+                return Asked { ok: false, why: "`lang` must be \"burxt\", \"bmx\" or \"star\"", lang: lang,
+                    source: source, bindings: bindings, has_bindings: has, workspace: workspace };
+            }
+            return Asked { ok: true, why: "", lang: lang, source: source, bindings: bindings,
+                has_bindings: has, workspace: workspace };
+        }
+    }
+}
+
+// The visitor's address for rate limiting. **`x-forwarded-for` only from a proxy on this machine**:
+// any client can type that header, so it is believed only when the connection itself comes from
+// 127.0.0.1 — the reverse proxy — and then its LAST entry is used, because a proxy appends the address
+// it saw and keeps whatever the client claimed in front of it.
+function client_address(ctx: Context, request: HttpRequest) -> String {
+    if ctx.peer == "127.0.0.1" {
+        match http_header(request, "x-forwarded-for") {
+            Some(list) => {
+                let parts: [String] = string_split(list, ",");
+                if len(parts) > 0 {
+                    let last: String = string_trim(parts[len(parts) - 1]);
+                    if len(last) > 0 {
+                        return last;
+                    }
+                }
+            }
+            None => { }
+        }
+    }
+    return ctx.peer;
+}
+
+pure function too_many(what: String, rule: String, wait: Int) -> HttpResponse allocates {
+    let r: HttpResponse = refusal(429, "too many " + what + " from your address (" + rule
+        + "), try again in " + to_string(wait) + "s");
+    return http_with_header(r, "Retry-After", to_string(wait));
+}
+
+// `?name=` as an Int, or the fallback.
+function query_int(request: HttpRequest, name: String, fallback: Int) -> Int {
+    match http_query_params(request) {
+        None => { return fallback; }
+        Some(params) => {
+            let mutable i: Int = 0;
+            while i < len(params) {
+                if params[i].name == name {
+                    return string_to_int(params[i].value, fallback);
+                }
+                i += 1;
+            }
+            return fallback;
+        }
+    }
+}
+
+// ---- the API ------------------------------------------------------------------------------------
+
+function api_check(ctx: Context, request: HttpRequest) -> HttpResponse
+        touches commands, files, input, clock, network {
+    let asked: Asked = asked_of(request.body);
+    if !asked.ok {
+        return refusal(400, asked.why);
+    }
+    if len(asked.source) > SOURCE_MAX_BYTES {
+        return refusal(413, "the source is over 64 KiB, which is as large as the playground checks");
+    }
+    let wait: Int = limit_hit(ctx.store, "check", client_address(ctx, request), CHECKS_PER_MINUTE, 60);
+    if wait > 0 {
+        return too_many("checks", "120 a minute", wait);
+    }
+    return json_answer(200, check_source(ctx.store, asked.lang, asked.source, asked.bindings,
+        asked.has_bindings, asked.workspace, "page"));
+}
+
+function api_run(ctx: Context, request: HttpRequest) -> HttpResponse
+        touches commands, files, input, clock, network {
+    let asked: Asked = asked_of(request.body);
+    if !asked.ok {
+        return refusal(400, asked.why);
+    }
+    if len(asked.source) > SOURCE_MAX_BYTES {
+        return refusal(413, "the source is over 64 KiB, which is as large as the playground runs");
+    }
+    let wait: Int = limit_hit(ctx.store, "run", client_address(ctx, request), RUNS_PER_MINUTE, 60);
+    if wait > 0 {
+        return too_many("runs", "20 a minute", wait);
+    }
+    let mutable slot: Int = 0 - 1;
+    if needs_sandbox(asked.lang) {
+        slot = slot_acquire(ctx.store, ctx.slots);
+        if slot < 0 {
+            return refusal(503, "busy — every sandbox is in use, try again");
+        }
+    }
+    let id: String = run_open(ctx.store, asked.lang);
+    if len(id) == 0 {
+        let released: Bool = unlock(slot);
+        return refusal(500, "the server could not record this run — try again");
+    }
+    let answer: String = "\{\"run\":" + q(id) + "\}";
+    if !needs_sandbox(asked.lang) {
+        // BMX renders in this process in milliseconds, so the run is finished before the answer goes.
+        let body: String = perform_run(ctx.store, id, asked.lang, asked.source, asked.bindings,
+            asked.workspace, "page");
+        return json_answer(200, answer);
+    }
+    let child: Int = os_fork();
+    if child == 0 {
+        let grandchild: Int = os_fork();
+        if grandchild == 0 {
+            let a: Bool = net_close(ctx.client);
+            let b: Bool = net_close(ctx.server);
+            let body: String = perform_run(ctx.store, id, asked.lang, asked.source, asked.bindings,
+                asked.workspace, "page");
+            // The slot's lock is released when this process exits and its descriptor closes.
+            exit(0);
+        }
+        exit(0);
+    }
+    if child > 0 {
+        let reaped: Int = os_wait_for_child();
+    }
+    // The worker's copy of the slot. The run process keeps its own, which is what holds the lock.
+    let released: Bool = unlock(slot);
+    if child < 0 {
+        return refusal(503, "the server could not start this run — try again");
+    }
+    return json_answer(200, answer);
+}
+
+function api_workspace(ctx: Context, request: HttpRequest, rest: String) -> HttpResponse
+        touches commands, files, input, clock, network {
+    // rest is "<id>", "<id>/events", or "<id>/assets/<name>"
+    let parts: [String] = string_split(rest, "/");
+    let id: String = parts[0];
+    if !workspace_exists(ctx.store, id) {
+        return refusal(404, "no workspace `" + id + "` — it may have been cleaned up after a day"
+            + " unused; POST /api/workspace makes a new one");
+    }
+    if len(parts) == 1 {
+        if request.method != "GET" {
+            return refusal(405, "a workspace is read with GET");
+        }
+        return json_answer(200, "\{\"id\":" + q(id) + ",\"assets\":" + assets_json(ctx.store, id)
+            + ",\"events\":" + to_string(event_count(ctx.store, id)) + "\}");
+    }
+    if len(parts) == 2 && parts[1] == "events" {
+        if request.method != "GET" {
+            return refusal(405, "events are read with GET");
+        }
+        return json_answer(200, events_json(ctx.store, id, query_int(request, "after", 0)));
+    }
+    if len(parts) == 3 && parts[1] == "assets" {
+        return api_asset(ctx, request, id, parts[2]);
+    }
+    return refusal(404, "no such endpoint: " + request.method + " " + request.path);
+}
+
+pure function allowed_upload_type(kind: String) -> Bool {
+    let bare: String = string_trim(string_to_lower_ascii(kind));
+    return bare == "image/png" || bare == "image/jpeg" || bare == "image/gif" || bare == "image/webp"
+        || bare == "image/svg+xml";
+}
+
+function api_asset(ctx: Context, request: HttpRequest, id: String, name: String) -> HttpResponse
+        touches commands, files, input, clock, network {
+    if !asset_name_ok(name) {
+        return refusal(400, "an image name is 1–64 characters of a-z, 0-9, `.`, `_` and `-`, not"
+            + " starting with a dot, ending .png, .jpg, .jpeg, .gif, .webp or .svg — `" + name
+            + "` is not one");
+    }
+    let path: String = workspace_dir(ctx.store, id) + "/assets/" + name;
+    if request.method == "DELETE" {
+        if !file_is_file(path) {
+            return refusal(404, "this workspace has no image called `" + name + "`");
+        }
+        let gone: Bool = file_delete(path);
+        if !gone {
+            return refusal(500, "the image could not be deleted — try again");
+        }
+        return json_answer(200, "\{\"deleted\":" + q(name) + "\}");
+    }
+    if request.method != "PUT" {
+        return refusal(405, "an image is uploaded with PUT and removed with DELETE");
+    }
+    let mutable kind: String = "";
+    match http_header(request, "content-type") {
+        Some(k) => { kind = k; }
+        None => { }
+    }
+    if !allowed_upload_type(kind) {
+        return refusal(415, "upload an image with Content-Type image/png, image/jpeg, image/gif,"
+            + " image/webp or image/svg+xml");
+    }
+    if len(request.body) > ASSET_MAX_BYTES {
+        return refusal(413, "that image is " + to_string(divide_floor(len(request.body), 1024))
+            + " KiB, and an image here can be at most 2 MiB");
+    }
+    if len(request.body) == 0 {
+        return refusal(400, "the upload is empty");
+    }
+    let replacing: Bool = file_is_file(path);
+    if !replacing && len(asset_names(ctx.store, id)) >= ASSET_MAX_COUNT {
+        return refusal(409, "this workspace already holds 20 images, which is the most it can — delete"
+            + " one first");
+    }
+    let wait: Int = limit_hit(ctx.store, "upload", client_address(ctx, request), UPLOADS_PER_HOUR, 3600);
+    if wait > 0 {
+        return too_many("uploads", "30 an hour", wait);
+    }
+    let temp: String = workspace_dir(ctx.store, id) + "/assets/.upload-" + random_id(8);
+    let wrote: Int = file_write(temp, request.body);
+    if wrote != len(request.body) || !file_move(temp, path) {
+        let dropped: Bool = file_delete(temp);
+        return refusal(500, "the image could not be saved — try again");
+    }
+    return json_answer(200, asset_json(id, name, len(request.body)));
+}
+
+function serve_asset(ctx: Context, request: HttpRequest, rest: String) -> HttpResponse
+        touches commands, files, input {
+    // rest is "<id>/assets/<name>"
+    let parts: [String] = string_split(rest, "/");
+    if len(parts) != 3 || parts[1] != "assets" || !asset_name_ok(parts[2])
+        || !workspace_exists(ctx.store, parts[0]) {
+        return refusal(404, "no such image");
+    }
+    let name: String = parts[2];
+    match file_response(workspace_dir(ctx.store, parts[0]) + "/assets/" + name, asset_type(name)) {
+        None => { return refusal(404, "no such image"); }
+        Some(found) => {
+            let mutable r: HttpResponse = http_with_header(found, "X-Content-Type-Options", "nosniff");
+            r = http_with_header(r, "Cache-Control", "no-cache");
+            // **An SVG can carry script.** Served with `sandbox`, it renders as an image and any script
+            // in it runs nowhere — opened directly, it is a document with no origin to act for.
+            if asset_type(name) == "image/svg+xml" {
+                r = http_with_header(r, "Content-Security-Policy", "sandbox");
+            }
+            return r;
+        }
+    }
+}
+
+// `/p/<run>/…` — a star preview: the page, the module and stylesheet the run built, and star's own
+// driver served from the fetched package. **Every file here is served under `sandbox allow-scripts`**,
+// so even opened directly rather than in the page's sandboxed iframe, a preview runs with an opaque
+// origin and cannot call this site's API as the visitor.
+function serve_preview(ctx: Context, request: HttpRequest, rest: String) -> HttpResponse
+        touches commands, files, input {
+    let slash: Int = string_find(rest, "/");
+    if slash < 0 {
+        let moved: HttpResponse = respond(301, "text/plain; charset=utf-8", "/p/" + rest + "/");
+        return http_with_header(moved, "Location", "/p/" + rest + "/");
+    }
+    let id: String = substring(rest, 0, slash);
+    let mutable file: String = substring(rest, slash + 1, len(rest) - slash - 1);
+    if len(file) == 0 {
+        file = "index.html";
+    }
+    if !is_id(id, RUN_ID_LENGTH) {
+        return refusal(404, "no such preview");
+    }
+    let mutable path: String = "";
+    if file == "index.html" || file == "showcase.wasm" || file == "showcase.css" {
+        path = run_dir(ctx.store, id) + "/" + file;
+    }
+    if file == "app.js" || file == "reconcile.js" {
+        if len(ctx.star_driver) > 0 {
+            path = ctx.star_driver + "/" + file;
+        }
+    }
+    if len(path) == 0 || !file_is_file(run_dir(ctx.store, id) + "/index.html") {
+        return refusal(404, "no such preview");
+    }
+    match file_response(path, content_type(file)) {
+        None => { return refusal(404, "no such preview file"); }
+        Some(found) => {
+            let r: HttpResponse = http_with_header(found, "Content-Security-Policy", "sandbox allow-scripts");
+            return http_with_header(r, "Cache-Control", "no-cache");
+        }
+    }
+}
+
+function api_status(ctx: Context) -> HttpResponse touches files {
+    let burxt: Bool = len(provisioned(ctx.store, "burxt")) > 0;
+    let star: Bool = len(provisioned(ctx.store, "star")) > 0;
+    return json_answer(200, "\{\"burxt\":\{\"check\":true,\"run\":" + json_bool(burxt) + "\},"
+        + "\"bmx\":\{\"check\":true,\"run\":true\},"
+        + "\"star\":\{\"check\":true,\"preview\":" + json_bool(star) + "\}\}");
+}
+
+function route(ctx: Context, request: HttpRequest) -> HttpResponse
+        touches commands, files, input, clock, network {
+    let path: String = request.path;
+    let method: String = request.method;
+    // MCP first: it answers its own preflight, which allows the headers an MCP client sends.
+    if string_starts_with(path, "/mcp/") {
+        return mcp_endpoint(ctx, request, substring(path, 5, len(path) - 5));
+    }
+    if method == "OPTIONS" {
+        let mutable r: HttpResponse = respond(204, "text/plain; charset=utf-8", "");
+        r = http_with_header(r, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+        r = http_with_header(r, "Access-Control-Allow-Headers", "content-type");
+        r = http_with_header(r, "Access-Control-Max-Age", "86400");
+        return r;
+    }
+    if path == "/api/check" {
+        if method != "POST" {
+            return refusal(405, "a check is a POST with \{\"lang\", \"source\"\}");
+        }
+        return api_check(ctx, request);
+    }
+    if path == "/api/run" {
+        if method != "POST" {
+            return refusal(405, "a run is a POST with \{\"lang\", \"source\"\}");
+        }
+        return api_run(ctx, request);
+    }
+    if string_starts_with(path, "/api/run/") {
+        let id: String = substring(path, 9, len(path) - 9);
+        if method == "DELETE" {
+            let outcome: Int = run_cancel(ctx.store, id);
+            if outcome == 0 {
+                return refusal(404, "no run `" + id + "` — runs are kept for a day");
+            }
+            if outcome == 2 {
+                return refusal(409, "that run has already finished, so there is nothing to cancel");
+            }
+            return json_answer(200, "\{\"cancelled\":" + q(id) + "\}");
+        }
+        if method != "GET" {
+            return refusal(405, "a run is read with GET and cancelled with DELETE");
+        }
+        let status: String = run_status(ctx.store, id);
+        if len(status) == 0 {
+            return refusal(404, "no run `" + id + "` — runs are kept for a day");
+        }
+        return json_answer(200, status);
+    }
+    if path == "/api/workspace" {
+        if method != "POST" {
+            return refusal(405, "a workspace is made with POST");
+        }
+        let id: String = workspace_create(ctx.store);
+        if len(id) == 0 {
+            return refusal(500, "the server could not make a workspace — try again");
+        }
+        return json_answer(200, "\{\"id\":" + q(id) + "\}");
+    }
+    if string_starts_with(path, "/api/workspace/") {
+        return api_workspace(ctx, request, substring(path, 15, len(path) - 15));
+    }
+    if path == "/api/status" {
+        return api_status(ctx);
+    }
+    if string_starts_with(path, "/w/") {
+        if method != "GET" && method != "HEAD" {
+            return refusal(405, "an image is read with GET");
+        }
+        return serve_asset(ctx, request, substring(path, 3, len(path) - 3));
+    }
+    if string_starts_with(path, "/p/") {
+        return serve_preview(ctx, request, substring(path, 3, len(path) - 3));
+    }
+    if string_starts_with(path, "/api/") || path == "/api" {
+        return refusal(404, "no such endpoint: " + method + " " + path);
+    }
+    return serve_static(ctx, request);
+}
+
+// One connection: accept, read, answer, close. Answers 1 when a request was served, 2 when it was a
+// heavy one (see HEAVY_BYTES), 0 when the accept timed out — the worker's chance to look up.
+function serve_once(store: Store, web: String, star_driver: String, slots: Int, server: Int) -> Int
+        touches commands, files, input, clock, network {
+    let got: Accepted = accept_peer(server);
+    if got.fd < 0 {
+        return 0;
+    }
+    // Five seconds for the request to arrive once its first bytes have (see `defer_accept` for why a
+    // connection that sends nothing never reaches here at all).
+    let a: Bool = socket_timeout(got.fd, 5, false);
+    let b: Bool = socket_timeout(got.fd, 30, true);
+    let ctx: Context = Context { store: store, web: web, star_driver: star_driver, slots: slots,
+        server: server, client: got.fd, peer: got.peer };
+    let incoming: Incoming = read_request(got.fd);
+    let mutable moved: Int = len(incoming.request.body);
+    if incoming.status == 200 {
+        let response: HttpResponse = route(ctx, incoming.request);
+        moved = moved + len(response.body);
+        let sent: Bool = send_response(got.fd, response);
+    } else {
+        if incoming.status != 0 {
+            let sent: Bool = send_response(got.fd, refusal(incoming.status, incoming.why));
+        }
+    }
+    let closed: Bool = net_close(got.fd);
+    if moved > HEAVY_BYTES {
+        return 2;
+    }
+    return 1;
+}
+
+function worker(store: Store, web: String, star_driver: String, slots: Int, server: Int, master: Int)
+        -> Int touches commands, files, input, clock, network {
+    let mutable served: Int = 0;
+    while served < REQUESTS_PER_WORKER {
+        if getppid() != master {
+            return served;
+        }
+        // Nothing built while serving escapes this body — only the Int — so the block releases the
+        // request's memory when it ends. Measured flat over thousands of requests; see tests/server.bx.
+        let one: Int = serve_once(store, web, star_driver, slots, server);
+        if one == 2 {
+            return served + 1;
+        }
+        served = served + one;
+    }
+    return served;
+}
+
+// Cleans up every ten minutes; looks up once a second so it leaves with its master.
+function janitor(store: Store, master: Int) -> Int touches commands, files, input, clock {
+    let mutable since: Int = 600;
+    while getppid() == master {
+        if since >= 600 {
+            let removed: Int = cleanup(store);
+            since = 0;
+        }
+        let slept: Bool = os_sleep(1000);
+        since += 1;
+    }
+    return 0;
+}
+
+// ---- provisioning ---------------------------------------------------------------------------------
+
+// Every declaration under `environments/` built into its sandbox image, and the reference recorded
+// where `provisioned` reads it. **This replaces comet v1's `POST /provision`**, which a public server
+// cannot offer: building an image takes minutes of somebody's CPU and a network the sandbox must not
+// have. It runs once, from the machine's own shell, before the server starts.
+function provision_all(store: Store) -> Int touches commands, files, input, clock {
+    let listing: Capture = os_capture_status("ls " + ENVIRONMENTS + "/*.json 2>/dev/null");
+    let files: [String] = string_lines(listing.output);
+    let mutable failed: Int = 0;
+    let mutable i: Int = 0;
+    while i < len(files) {
+        let path: String = string_trim(files[i]);
+        if len(path) > 0 {
+            let d: Declaration = read_declaration(path);
+            if !d.ok {
+                print("  " + path + ": " + d.why);
+                failed += 1;
+            } else {
+                print("  " + d.id + ": provisioning (the first build takes a few minutes)");
+                let flushed: Bool = os_flush();
+                match file_temp_directory("comet-provision") {
+                    None => {
+                        print("  " + d.id + ": FAILED — cannot make a build directory");
+                        failed += 1;
+                    }
+                    Some(scratch) => {
+                        let done: Provisioned = provision(d, scratch);
+                        let gone: Capture = os_capture_status("rm -rf " + quoted(scratch));
+                        if !done.ok {
+                            print("  " + d.id + ": FAILED — " + done.why);
+                            failed += 1;
+                        } else {
+                            let noted: String = "\{\"reference\":" + q(done.reference) + ",\"digest\":"
+                                + q(done.digest) + "\}";
+                            let wrote: Bool = write_atomically(store.root + "/" + d.id + ".json", noted);
+                            print("  " + d.id + ": ready (" + done.reference + ")");
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return failed;
+}
+
+// ---- main -----------------------------------------------------------------------------------------
+
+// **Read through a function, not assigned in the loop that finds them.** The first version assigned
+// `data_dir = value` inside the argument loop, and Burxt 1.7.0 released `value` at the end of that
+// loop's body anyway: `--data /tmp/x` arrived at `store_open` as `/tmp/x` with its tail overwritten —
+// `sh: Unterminated quoted string`, then `region memory exhausted`. A function's answer lands in its
+// caller's region, which is the shape the language guarantees. Reported to the language session with
+// this file as the reproduction (it did not reproduce in a 25-line extract).
+function option_text(name: String, fallback: String) -> String touches input {
+    let mutable i: Int = 1;
+    while i + 1 < os_arg_count() {
+        if os_arg(i) == name {
+            return os_arg(i + 1);
+        }
+        i += 1;
+    }
+    return fallback;
+}
+
+function option_int(name: String, fallback: Int) -> Int touches input {
+    let text: String = option_text(name, "");
+    if len(text) == 0 {
+        return fallback;
+    }
+    return string_to_int(text, 0);
+}
+
+// Every argument must be a known option, so a typo is refused rather than ignored.
+function options_known() -> Bool touches input {
+    let mutable i: Int = 1;
+    while i < os_arg_count() {
+        let flag: String = os_arg(i);
+        if flag == "--provision" {
+            i += 1;
+        } else {
+            if flag == "--port" || flag == "--workers" || flag == "--sandboxes" || flag == "--data"
+                || flag == "--web" {
+                i += 2;
+            } else {
+                print_error("comet: unknown option `" + flag + "`. Options: --port N, --workers N,"
+                    + " --sandboxes N, --data DIR, --web DIR, --provision");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+function option_flag(name: String) -> Bool touches input {
+    let mutable i: Int = 1;
+    while i < os_arg_count() {
+        if os_arg(i) == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+if !options_known() {
+    exit(2);
+}
+let listen_port: Int = option_int("--port", 3000);
+let worker_count: Int = option_int("--workers", 16);
+let slot_count: Int = option_int("--sandboxes", 4);
+let data_dir: String = option_text("--data", "state");
+let web_dir: String = option_text("--web", "web");
+let provision_only: Bool = option_flag("--provision");
+if listen_port < 1 || listen_port > 65535 || worker_count < 1 || worker_count > 256 || slot_count < 1 || len(data_dir) == 0 {
+    print_error("comet: --port must be 1–65535, --workers 1–256, --sandboxes at least 1, --data a"
+        + " directory");
+    exit(2);
+}
+
+let the_store: Store = store_open(data_dir);
+if !file_is_directory(data_dir + "/runs") {
+    print_error("comet: cannot use `" + data_dir + "` as the data directory — it could not be created");
+    exit(2);
+}
+
+if provision_only {
+    let failed: Int = provision_all(the_store);
+    if failed > 0 {
+        exit(1);
+    }
+    exit(0);
+}
+
+if !file_is_file(web_dir + "/index.html") {
+    print_error("comet: no " + web_dir + "/index.html — run this from the repository root, or pass --web");
+    exit(2);
+}
+
+// star's driver, from the package `burxt fetch` put in `.burxt/`. A preview needs it; everything else
+// does not, so its absence is said once here and previews answer 404 rather than the server refusing.
+let driver_found: Capture = os_capture_status("ls -d .burxt/packages/*star-burxt*/examples 2>/dev/null | head -1");
+let driver_dir: String = string_trim(driver_found.output);
+if len(driver_dir) == 0 || !file_is_file(driver_dir + "/app.js") {
+    print_error("comet: star's driver was not found under .burxt/ — run `burxt fetch`. Previews will not"
+        + " load until it is.");
+}
+
+match net_listen(listen_port, 128) {
+    None => {
+        print_error("comet: cannot listen on " + to_string(listen_port) + " — something else is probably using"
+            + " it; pass --port");
+        exit(1);
+    }
+    Some(listener) => {
+        let timed: Bool = socket_timeout(listener, 1, false);
+        let deferred: Bool = defer_accept(listener, 30);
+        let master_pid: Int = os_pid();
+        print("comet on http://localhost:" + to_string(listen_port) + " — " + to_string(worker_count)
+            + " workers, " + to_string(slot_count) + " sandboxes, data in " + data_dir);
+        let flushed: Bool = os_flush();
+
+        let mutable janitor_pid: Int = os_fork();
+        if janitor_pid == 0 {
+            let x: Bool = net_close(listener);
+            let j: Int = janitor(the_store, master_pid);
+            exit(0);
+        }
+        let mutable w: Int = 0;
+        while w < worker_count {
+            let pid: Int = os_fork();
+            if pid == 0 {
+                let n: Int = worker(the_store, web_dir, driver_dir, slot_count, listener, master_pid);
+                exit(0);
+            }
+            w += 1;
+        }
+        // Replace whatever exits. A short pause before each replacement, so a worker that dies at once
+        // — a bug, a full disk — costs a fork every 100 ms rather than a fork storm.
+        while true {
+            let gone: Int = os_wait_for_child();
+            if gone < 0 {
+                let slept: Bool = os_sleep(1000);
+            } else {
+                let paused: Bool = os_sleep(100);
+                if gone == janitor_pid {
+                    janitor_pid = os_fork();
+                    if janitor_pid == 0 {
+                        let x: Bool = net_close(listener);
+                        let j: Int = janitor(the_store, master_pid);
+                        exit(0);
+                    }
+                } else {
+                    let pid: Int = os_fork();
+                    if pid == 0 {
+                        let n: Int = worker(the_store, web_dir, driver_dir, slot_count, listener, master_pid);
+                        exit(0);
+                    }
+                }
+            }
+        }
+    }
+}

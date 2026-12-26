@@ -1,0 +1,646 @@
+// comet's MCP endpoint: a visitor connects their OWN agent to their workspace, and watches it work.
+//
+//     POST /mcp/<workspace>      JSON-RPC 2.0, MCP's Streamable HTTP transport, answered as JSON
+//
+// **We never call a model.** The visitor's agent (Claude Code, Claude Desktop, Cursor…) connects here
+// with the command the page shows, learns the language from `guide`, and writes, checks and runs code
+// through the same functions the page calls. Every `check`, `run` and `show` is recorded as an Event
+// `by: "agent"` in the workspace, which is what the visitor's open tab polls and replays.
+//
+// **This file is part of `comet.bx`, not a program of its own.** A Burxt `use` is a photocopy into
+// one buffer, so the functions here call `comet.bx`'s own `api_asset`, `client_address` and `refusal`
+// directly. That is the point: an upload made by an agent passes through the very function an upload
+// made by the page does — the same name rule, size and count limits, and the same per-address budget —
+// rather than a second copy of those rules that could drift from the first. Checks and runs likewise
+// spend the page's budgets (`limit_hit` with the same kinds), so connecting an agent is not a way
+// around them.
+//
+// ---- the transport, and the choices made in it ----------------------------------------------------
+//
+// - Replies are `application/json`; no server-sent event stream is offered, which the specification
+//   allows. A GET (a client asking for a stream) is 405, as the specification says it must be then.
+// - **The workspace id in the URL is the session.** No `Mcp-Session-Id` is issued: an id a client
+//   must echo would only restate the URL, and a session the server forgets after a restart would turn
+//   a working connection into a 404 the client then has to recover from.
+// - A notification, or a response a client sends back, is 202 with no body. A batch (an array, which
+//   2025-03-26 allows and 2025-06-18 removed) is answered element by element.
+// - A body that is not JSON is a -32700 parse error with HTTP 400; every other JSON-RPC error is
+//   answered 200, because it is an answer to a request that arrived.
+use "std/string.bx";
+use "std/json.bx";
+use "std/files.bx";
+use "std/http.bx";
+use "std/encoding.bx";
+use "lang.bx";
+use "store.bx";
+
+const MCP_LATEST: String = "2025-06-18";
+// How long a `run` may wait for a free sandbox before it says the server is busy. The run itself is
+// bounded by its environment's own deadline (10 s for Burxt), so a run answers within about 45 s.
+const MCP_SLOT_WAIT_MS: Int = 30000;
+// A server-defined JSON-RPC code (the -32000..-32099 range is reserved for exactly this).
+const MCP_NO_WORKSPACE: Int = 0 - 32001;
+
+pure function mcp_instructions() -> String allocates {
+    return "comet is a public playground for the Burxt family of languages: Burxt"
+        + " (a strict compiled language with exact money arithmetic, effects and contracts), BMX (a markup"
+        + " language with \{\{ slots \}\}) and star-burxt (.sbmx interactive components). This connection is one"
+        + " visitor's workspace, and they are watching: every check, run and show appears live in their"
+        + " browser tab. These languages are not like ones you know and guessed syntax will be refused, so"
+        + " call `guide` with the language FIRST and write from it. Then `check` until it is clean, then"
+        + " `run`. `show` puts code in the visitor's editor without running it; `list_assets` and"
+        + " `upload_asset` handle images the code can use.";
+}
+
+// ---- JSON-RPC pieces --------------------------------------------------------------------------------
+
+pure function mcp_version_supported(v: String) -> Bool {
+    return v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05";
+}
+
+// Whether an object carries `name` at all. `field_of` answers Null for an absent field and for a field
+// that IS null, and JSON-RPC needs the difference: a message with no `id` is a notification.
+pure function mcp_has(value: Json, name: String) -> Bool {
+    match value {
+        Object(fields) => {
+            let mutable i: Int = 0;
+            while i < len(fields) {
+                if fields[i].name == name {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        }
+        Null => { return false; }
+        Truth(b) => { return false; }
+        Number(n) => { return false; }
+        Text(s) => { return false; }
+        List(items) => { return false; }
+    }
+}
+
+// `id` is already rendered JSON — a number or a string exactly as the client sent it.
+pure function mcp_result(id: String, result: String) -> String allocates {
+    return "\{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "\}";
+}
+
+pure function mcp_error(id: String, code: Int, message: String) -> String allocates {
+    return "\{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":\{\"code\":" + to_string(code)
+        + ",\"message\":" + q(message) + "\}\}";
+}
+
+// A tool's answer: one text block, and whether the agent should treat it as a failure.
+pure function mcp_tool_text(text: String, is_error: Bool) -> String allocates {
+    return "\{\"content\":[\{\"type\":\"text\",\"text\":" + q(text) + "\}],\"isError\":"
+        + json_bool(is_error) + "\}";
+}
+
+function mcp_json(text: String) -> Json {
+    match json_parse(text) {
+        Ok(v) => { return v; }
+        Error(bad) => { return Json.Null; }
+    }
+}
+
+function mcp_list(v: Json) -> [Json] {
+    let mutable none: [Json] = [];
+    match v {
+        List(items) => { return items; }
+        Null => { return none; }
+        Truth(b) => { return none; }
+        Number(n) => { return none; }
+        Text(s) => { return none; }
+        Object(f) => { return none; }
+    }
+}
+
+function mcp_truth(v: Json) -> Bool {
+    match v {
+        Truth(b) => { return b; }
+        Null => { return false; }
+        Number(n) => { return false; }
+        Text(s) => { return false; }
+        List(items) => { return false; }
+        Object(f) => { return false; }
+    }
+}
+
+// ---- what the agent is told ------------------------------------------------------------------------
+
+pure function mcp_initialize(asked: String) -> String allocates {
+    let mutable version: String = MCP_LATEST;
+    if mcp_version_supported(asked) {
+        version = asked;
+    }
+    return "\{\"protocolVersion\":" + q(version)
+        + ",\"capabilities\":\{\"tools\":\{\"listChanged\":false\}\}"
+        + ",\"serverInfo\":\{\"name\":\"comet\",\"title\":\"comet — the Burxt playground\",\"version\":\"2.0.0\"\}"
+        + ",\"instructions\":" + q(mcp_instructions()) + "\}";
+}
+
+pure function mcp_language_schema() -> String allocates {
+    return "\"language\":\{\"type\":\"string\",\"enum\":[\"burxt\",\"bmx\",\"star\"],"
+        + "\"description\":\"burxt (a .bx program), bmx (a markup document) or star (a .sbmx component)\"\}";
+}
+
+pure function mcp_source_schema() -> String allocates {
+    return "\"source\":\{\"type\":\"string\",\"description\":\"The whole file, at most 64 KiB\"\}";
+}
+
+pure function mcp_bindings_schema() -> String allocates {
+    return "\"bindings\":\{\"type\":[\"object\",\"string\"],\"description\":\"BMX only: the values for the"
+        + " document's \{\{ slots \}\}, as an object of strings, numbers, booleans or null (or that object"
+        + " as JSON text)\"\}";
+}
+
+pure function mcp_tool(name: String, title: String, description: String, properties: String,
+        required: String, read_only: Bool) -> String allocates {
+    return "\{\"name\":" + q(name) + ",\"title\":" + q(title) + ",\"description\":" + q(description)
+        + ",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{" + properties + "\},\"required\":["
+        + required + "],\"additionalProperties\":false\}"
+        + ",\"annotations\":\{\"readOnlyHint\":" + json_bool(read_only) + ",\"openWorldHint\":false\}\}";
+}
+
+pure function mcp_tools() -> String allocates {
+    let lang: String = mcp_language_schema();
+    let source: String = mcp_source_schema();
+    let bindings: String = mcp_bindings_schema();
+    return "\{\"tools\":["
+        + mcp_tool("guide", "Learn a language",
+            "A concise reference for one language: syntax, types, the standard library, and the"
+            + " compiler's common refusals with their fixes. Every example in it is checked. Read it"
+            + " BEFORE writing code in that language — guessed syntax is refused.",
+            lang, "\"language\"", true) + ","
+        + mcp_tool("check", "Check code",
+            "Compile-check a whole file without running it. Answers each problem as"
+            + " `line:col–line:col severity: message` (1-based, end exclusive), then the raw JSON."
+            + " The visitor sees the check in their editor.",
+            lang + "," + source + "," + bindings, "\"language\",\"source\"", false) + ","
+        + mcp_tool("run", "Run code",
+            "Run a whole file and wait for the result (up to about a minute). Burxt runs in a sandbox"
+            + " with no network and a 10 s limit; BMX renders to HTML; a star component builds to an"
+            + " interactive preview whose URL is returned. A file that does not compile comes back as"
+            + " its problems, with isError. The visitor sees the code and the result.",
+            lang + "," + source + "," + bindings, "\"language\",\"source\"", false) + ","
+        + mcp_tool("show", "Show code to the visitor",
+            "Put code in the visitor's editor without checking or running it.",
+            lang + "," + source, "\"language\",\"source\"", false) + ","
+        + mcp_tool("list_assets", "List images",
+            "The images in this workspace: name, URL, size and type. A Burxt program reads them at"
+            + " /work/assets/<name>; a BMX link to a bare name like logo.png points at the upload.",
+            "", "", true) + ","
+        + mcp_tool("upload_asset", "Upload an image",
+            "Add or replace an image in this workspace. PNG, JPEG, GIF, WebP or SVG; at most 2 MiB and"
+            + " 20 images; the name is 1–64 characters of a-z 0-9 . _ - ending in its extension.",
+            "\"name\":\{\"type\":\"string\",\"description\":\"e.g. logo.png\"\},"
+            + "\"base64\":\{\"type\":\"string\",\"description\":\"The image's bytes, base64 (standard"
+            + " alphabet, padded); a data: URL prefix is accepted\"\}",
+            "\"name\",\"base64\"", false)
+        + "]\}";
+}
+
+// ---- formatting results for an agent ------------------------------------------------------------------
+
+// `2:14–2:18 error: message`, one per line.
+function mcp_diag_lines(ds: [Json]) -> String {
+    let mutable out: String = "";
+    let mutable i: Int = 0;
+    while i < len(ds) {
+        let d: Json = ds[i];
+        out = out + to_string(int_of(field_of(d, "line"), 1)) + ":" + to_string(int_of(field_of(d, "column"), 1))
+            + "–" + to_string(int_of(field_of(d, "endLine"), 1)) + ":"
+            + to_string(int_of(field_of(d, "endColumn"), 1)) + " " + text_of(field_of(d, "severity")) + ": "
+            + text_of(field_of(d, "message")) + "\n";
+        i += 1;
+    }
+    return out;
+}
+
+function mcp_errors_in(ds: [Json]) -> Bool {
+    let mutable i: Int = 0;
+    while i < len(ds) {
+        if text_of(field_of(ds[i], "severity")) == "error" {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// `http://host` — the address the agent used to reach this server, for URLs it can hand on. The
+// forwarded scheme is believed on the same terms as the forwarded address: only from the proxy on
+// this machine.
+function mcp_origin(ctx: Context, request: HttpRequest) -> String {
+    let mutable scheme: String = "http";
+    if ctx.peer == "127.0.0.1" {
+        match http_header(request, "x-forwarded-proto") {
+            Some(p) => {
+                let first: String = string_trim(string_to_lower_ascii(string_split(p, ",")[0]));
+                if first == "https" || first == "http" {
+                    scheme = first;
+                }
+            }
+            None => { }
+        }
+    }
+    let mutable host: String = "localhost";
+    match http_header(request, "host") {
+        Some(h) => {
+            let bare: String = string_trim(h);
+            if len(bare) > 0 && !string_contains(bare, "/") && !string_contains(bare, " ") {
+                host = bare;
+            }
+        }
+        None => { }
+    }
+    return scheme + "://" + host;
+}
+
+// ---- the tools ------------------------------------------------------------------------------------
+
+class McpCode { ok: Bool, why: String, lang: String, source: String, bindings: String, has_bindings: Bool }
+
+// `language` and `source` (and `bindings`) from a tool's arguments, or the sentence saying what is wrong.
+function mcp_code_of(args: Json) -> McpCode {
+    let mutable lang: String = text_of(field_of(args, "language"));
+    if lang == "sbmx" || lang == "star-burxt" {
+        lang = "star";
+    }
+    let source: String = text_of(field_of(args, "source"));
+    let mutable bindings: String = "";
+    let mutable has: Bool = false;
+    match field_of(args, "bindings") {
+        Text(s) => { bindings = s; has = true; }
+        Object(fields) => { bindings = json_render(field_of(args, "bindings")); has = true; }
+        Null => { }
+        Truth(b) => { }
+        Number(n) => { }
+        List(items) => { }
+    }
+    if !language_ok(lang) {
+        return McpCode { ok: false, why: "`language` must be \"burxt\", \"bmx\" or \"star\"", lang: lang,
+            source: source, bindings: bindings, has_bindings: has };
+    }
+    if !mcp_has(args, "source") {
+        return McpCode { ok: false, why: "`source` is missing: send the whole file as a string", lang: lang,
+            source: source, bindings: bindings, has_bindings: has };
+    }
+    if len(source) > SOURCE_MAX_BYTES {
+        return McpCode { ok: false, why: "the source is " + to_string(divide_floor(len(source), 1024))
+            + " KiB, and the playground takes at most 64 KiB", lang: lang, source: source,
+            bindings: bindings, has_bindings: has };
+    }
+    return McpCode { ok: true, why: "", lang: lang, source: source, bindings: bindings, has_bindings: has };
+}
+
+function mcp_guide(ctx: Context, workspace: String, args: Json) -> String
+        touches commands, files, input, clock, network {
+    let mutable lang: String = text_of(field_of(args, "language"));
+    if lang == "sbmx" || lang == "star-burxt" {
+        lang = "star";
+    }
+    if !language_ok(lang) {
+        return mcp_tool_text("`language` must be \"burxt\", \"bmx\" or \"star\"", true);
+    }
+    match file_read_maybe("guides/" + lang + ".md") {
+        None => {
+            return mcp_tool_text("the " + lang + " guide is missing from this server — this is the server's"
+                + " fault, not yours; the language's documentation is at https://burxt-lang.org", true);
+        }
+        Some(text) => {
+            let n: Int = record_event(ctx.store, workspace, "guide", "", "",
+                "\{\"language\":" + q(lang) + "\}", "agent");
+            return mcp_tool_text(text, false);
+        }
+    }
+}
+
+function mcp_check(ctx: Context, request: HttpRequest, workspace: String, args: Json) -> String
+        touches commands, files, input, clock, network {
+    let code: McpCode = mcp_code_of(args);
+    if !code.ok {
+        return mcp_tool_text(code.why, true);
+    }
+    let wait: Int = limit_hit(ctx.store, "check", client_address(ctx, request), CHECKS_PER_MINUTE, 60);
+    if wait > 0 {
+        return mcp_tool_text("too many checks from this address (120 a minute), try again in "
+            + to_string(wait) + "s", true);
+    }
+    let result: String = check_source(ctx.store, code.lang, code.source, code.bindings, code.has_bindings,
+        workspace, "agent");
+    let parsed: Json = mcp_json(result);
+    let ds: [Json] = mcp_list(field_of(parsed, "diagnostics"));
+    let ok: Bool = mcp_truth(field_of(parsed, "ok"));
+    let mutable text: String = "";
+    if ok && len(ds) == 0 {
+        text = "No problems: the " + code.lang + " source checks clean ("
+            + to_string(int_of(field_of(parsed, "ms"), 0)) + " ms).\n";
+    } else {
+        text = to_string(len(ds)) + " problem(s):\n" + mcp_diag_lines(ds);
+    }
+    return mcp_tool_text(text + "\nRaw result: " + result, !ok);
+}
+
+function mcp_run(ctx: Context, request: HttpRequest, workspace: String, args: Json) -> String
+        touches commands, files, input, clock, network {
+    let code: McpCode = mcp_code_of(args);
+    if !code.ok {
+        return mcp_tool_text(code.why, true);
+    }
+    let wait: Int = limit_hit(ctx.store, "run", client_address(ctx, request), RUNS_PER_MINUTE, 60);
+    if wait > 0 {
+        return mcp_tool_text("too many runs from this address (20 a minute), try again in "
+            + to_string(wait) + "s", true);
+    }
+    let result: String = run_and_wait(ctx.store, code.lang, code.source, code.bindings, workspace,
+        MCP_SLOT_WAIT_MS, ctx.slots, "agent");
+    let r: Json = mcp_json(result);
+    let ds: [Json] = mcp_list(field_of(r, "diagnostics"));
+    let mutable text: String = "";
+    let mutable failed: Bool = false;
+    if mcp_errors_in(ds) {
+        failed = true;
+        text = "It did not compile, so nothing ran. " + to_string(len(ds)) + " problem(s):\n"
+            + mcp_diag_lines(ds) + "\n";
+    }
+    let exit_value: Json = field_of(r, "exit");
+    let mutable exit_text: String = "none — nothing ran";
+    match exit_value {
+        Number(n) => {
+            exit_text = n;
+            if n != "0" {
+                failed = true;
+            }
+        }
+        Null => { failed = true; }
+        Truth(b) => { }
+        Text(s) => { }
+        List(items) => { }
+        Object(f) => { }
+    }
+    let timed_out: Bool = mcp_truth(field_of(r, "timed_out"));
+    if timed_out {
+        failed = true;
+    }
+    text = text + "exit: " + exit_text + "\n";
+    if code.lang != "bmx" {
+        text = text + "timed_out: " + json_bool(timed_out) + " (limit "
+            + to_string(int_of(field_of(r, "limit_ms"), 0)) + " ms)\n";
+    }
+    match field_of(r, "ms") {
+        Number(n) => { text = text + "time: " + n + " ms\n"; }
+        Null => { }
+        Truth(b) => { }
+        Text(s) => { }
+        List(items) => { }
+        Object(f) => { }
+    }
+    let preview: String = text_of(field_of(r, "preview"));
+    if len(preview) > 0 {
+        text = text + "preview: " + mcp_origin(ctx, request) + preview
+            + "  (an interactive page; the visitor sees it beside the code)\n";
+    }
+    if code.lang == "bmx" {
+        text = text + "html:\n" + text_of(field_of(r, "html")) + "\n";
+    }
+    text = text + "stdout:\n" + text_of(field_of(r, "stdout")) + "\nstderr:\n" + text_of(field_of(r, "stderr"))
+        + "\n";
+    return mcp_tool_text(text + "\nRaw result: " + result, failed);
+}
+
+function mcp_show(ctx: Context, request: HttpRequest, workspace: String, args: Json) -> String
+        touches commands, files, input, clock, network {
+    let code: McpCode = mcp_code_of(args);
+    if !code.ok {
+        return mcp_tool_text(code.why, true);
+    }
+    let wait: Int = limit_hit(ctx.store, "check", client_address(ctx, request), CHECKS_PER_MINUTE, 60);
+    if wait > 0 {
+        return mcp_tool_text("too many edits and checks from this address (120 a minute), try again in "
+            + to_string(wait) + "s", true);
+    }
+    let n: Int = record_event(ctx.store, workspace, "edit", code.lang, code.source, "null", "agent");
+    if n < 0 {
+        return mcp_tool_text("the edit could not be recorded — try again", true);
+    }
+    return mcp_tool_text("The visitor's editor now holds this " + code.lang + " source ("
+        + to_string(len(string_lines(code.source))) + " lines). Nothing was checked or run.", false);
+}
+
+function mcp_list_assets(ctx: Context, request: HttpRequest, workspace: String) -> String
+        touches commands, files, input, clock, network {
+    let listed: String = assets_json(ctx.store, workspace);
+    let items: [Json] = mcp_list(mcp_json(listed));
+    let origin: String = mcp_origin(ctx, request);
+    let mutable text: String = "";
+    if len(items) == 0 {
+        text = "This workspace has no images yet. Upload one with upload_asset, or the visitor can drop"
+            + " one on the page.\n";
+    } else {
+        text = to_string(len(items)) + " image(s):\n";
+        let mutable i: Int = 0;
+        while i < len(items) {
+            text = text + text_of(field_of(items[i], "name")) + "  " + text_of(field_of(items[i], "type"))
+                + "  " + text_of(field_of(items[i], "bytes")) + " bytes  " + origin
+                + text_of(field_of(items[i], "url")) + "\n";
+            i += 1;
+        }
+        text = text + "A Burxt program reads them at /work/assets/<name>; in BMX, link the bare name.\n";
+    }
+    return mcp_tool_text(text + "\nRaw result: " + listed, false);
+}
+
+// The base64 an agent sent, without whitespace or a `data:…;base64,` prefix.
+pure function mcp_bare_base64(text: String) -> String allocates {
+    let mutable from: Int = 0;
+    if string_starts_with(text, "data:") {
+        let comma: Int = string_find(text, ",");
+        if comma >= 0 {
+            from = comma + 1;
+        }
+    }
+    let mutable keep: [Int] = [];
+    let mutable i: Int = from;
+    while i < len(text) {
+        let b: Int = byte_at(text, i);
+        if b != 32 && b != 10 && b != 13 && b != 9 {
+            let added: Int = push(keep, b);
+        }
+        i += 1;
+    }
+    return from_bytes(keep);
+}
+
+// **Through `api_asset`, the page's own upload handler**, with a request built from the agent's
+// arguments: the name and type rules, the 2 MiB and 20-image limits and the per-address budget are the
+// page's, by construction. The original headers ride along so `client_address` finds the same address.
+function mcp_upload(ctx: Context, request: HttpRequest, workspace: String, args: Json) -> String
+        touches commands, files, input, clock, network {
+    let name: String = text_of(field_of(args, "name"));
+    if !mcp_has(args, "base64") {
+        return mcp_tool_text("`base64` is missing: send the image's bytes as base64", true);
+    }
+    let mutable bytes: [Int] = [];
+    match encoding_base64_decode(mcp_bare_base64(text_of(field_of(args, "base64")))) {
+        None => {
+            return mcp_tool_text("`base64` is not valid base64 (the standard alphabet A-Z a-z 0-9 + /,"
+                + " padded with = to a multiple of 4)", true);
+        }
+        Some(decoded) => { bytes = decoded; }
+    }
+    let mutable headers: [HttpHeader] = [];
+    let mutable i: Int = 0;
+    while i < len(request.headers) {
+        if !string_equals_ignore_case(request.headers[i].name, "content-type")
+            && !string_equals_ignore_case(request.headers[i].name, "content-length") {
+            let kept: Int = push(headers, request.headers[i]);
+        }
+        i += 1;
+    }
+    let typed: Int = push(headers, HttpHeader { name: "Content-Type", value: asset_type(name) });
+    let upload: HttpRequest = HttpRequest { method: "PUT", target: request.target, path: request.path,
+        query: "", version: request.version, headers: headers, body: from_bytes(bytes) };
+    let answer: HttpResponse = api_asset(ctx, upload, workspace, name);
+    if answer.status != 200 {
+        return mcp_tool_text(text_of(field_of(mcp_json(answer.body), "error")), true);
+    }
+    let n: Int = record_event(ctx.store, workspace, "upload", "", "", answer.body, "agent");
+    let asset: Json = mcp_json(answer.body);
+    return mcp_tool_text("Uploaded " + name + " (" + text_of(field_of(asset, "bytes")) + " bytes, "
+        + text_of(field_of(asset, "type")) + ") at " + mcp_origin(ctx, request)
+        + text_of(field_of(asset, "url")) + ". A Burxt program reads it at /work/assets/" + name
+        + "; in BMX, link the bare name `" + name + "`.\n\nRaw result: " + answer.body, false);
+}
+
+// ---- one message ------------------------------------------------------------------------------------
+
+// The response to one JSON-RPC message, or "" when it wants none (a notification, or a response).
+function mcp_one(ctx: Context, request: HttpRequest, workspace: String, message: Json) -> String
+        touches commands, files, input, clock, network {
+    let has_id: Bool = mcp_has(message, "id");
+    let mutable id: String = "null";
+    if has_id {
+        id = json_render(field_of(message, "id"));
+    }
+    if !mcp_has(message, "method") {
+        if has_id && (mcp_has(message, "result") || mcp_has(message, "error")) {
+            return "";
+        }
+        return mcp_error(id, 0 - 32600, "not a JSON-RPC request: a request is an object with"
+            + " \"jsonrpc\":\"2.0\", a \"method\" and an \"id\"");
+    }
+    if !has_id {
+        return "";
+    }
+    if text_of(field_of(message, "jsonrpc")) != "2.0" {
+        return mcp_error(id, 0 - 32600, "a request must say \"jsonrpc\":\"2.0\"");
+    }
+    if !workspace_exists(ctx.store, workspace) {
+        return mcp_error(id, MCP_NO_WORKSPACE, "no workspace `" + workspace + "` on this server — it may"
+            + " have been cleaned up after a day unused. Open the playground page, choose \"Connect your"
+            + " agent\", and use the fresh command it shows.");
+    }
+    let method: String = text_of(field_of(message, "method"));
+    let params: Json = field_of(message, "params");
+    if method == "initialize" {
+        return mcp_result(id, mcp_initialize(text_of(field_of(params, "protocolVersion"))));
+    }
+    if method == "ping" {
+        return mcp_result(id, "\{\}");
+    }
+    if method == "tools/list" {
+        return mcp_result(id, mcp_tools());
+    }
+    if method == "tools/call" {
+        let tool: String = text_of(field_of(params, "name"));
+        let args: Json = field_of(params, "arguments");
+        if tool == "guide" { return mcp_result(id, mcp_guide(ctx, workspace, args)); }
+        if tool == "check" { return mcp_result(id, mcp_check(ctx, request, workspace, args)); }
+        if tool == "run" { return mcp_result(id, mcp_run(ctx, request, workspace, args)); }
+        if tool == "show" { return mcp_result(id, mcp_show(ctx, request, workspace, args)); }
+        if tool == "list_assets" { return mcp_result(id, mcp_list_assets(ctx, request, workspace)); }
+        if tool == "upload_asset" { return mcp_result(id, mcp_upload(ctx, request, workspace, args)); }
+        return mcp_error(id, 0 - 32602, "no tool called `" + tool + "` — the tools are guide, check, run,"
+            + " show, list_assets and upload_asset");
+    }
+    return mcp_error(id, 0 - 32601, "method not found: `" + method + "` — this server answers initialize,"
+        + " ping, tools/list and tools/call");
+}
+
+pure function mcp_answer(status: Int, body: String) -> HttpResponse allocates {
+    return http_with_header(respond(status, "application/json", body), "Cache-Control", "no-store");
+}
+
+pure function mcp_accepted() -> HttpResponse allocates {
+    return respond(202, "application/json", "");
+}
+
+// ---- the endpoint ---------------------------------------------------------------------------------
+
+// `rest` is what follows `/mcp/`: the workspace id.
+function mcp_endpoint(ctx: Context, request: HttpRequest, rest: String) -> HttpResponse
+        touches commands, files, input, clock, network {
+    let mutable workspace: String = rest;
+    if string_ends_with(workspace, "/") {
+        workspace = substring(workspace, 0, len(workspace) - 1);
+    }
+    if request.method == "OPTIONS" {
+        let mutable r: HttpResponse = respond(204, "text/plain; charset=utf-8", "");
+        r = http_with_header(r, "Access-Control-Allow-Methods", "POST, OPTIONS");
+        r = http_with_header(r, "Access-Control-Allow-Headers",
+            "content-type, accept, authorization, mcp-protocol-version, mcp-session-id, last-event-id");
+        r = http_with_header(r, "Access-Control-Max-Age", "86400");
+        return r;
+    }
+    if request.method != "POST" {
+        let refused: HttpResponse = refusal(405, "this MCP endpoint takes JSON-RPC as a POST; it offers no"
+            + " event stream to GET. Connect with `claude mcp add --transport http comet <this URL>`");
+        return http_with_header(refused, "Allow", "POST, OPTIONS");
+    }
+    if string_contains(workspace, "/") || len(workspace) == 0 {
+        return mcp_answer(404, mcp_error("null", MCP_NO_WORKSPACE, "the MCP address is /mcp/<workspace>"
+            + " — open the playground page and choose \"Connect your agent\" for yours"));
+    }
+    match json_parse(request.body) {
+        Error(bad) => {
+            return mcp_answer(400, mcp_error("null", 0 - 32700, "parse error: the body is not JSON ("
+                + bad + ")"));
+        }
+        Ok(value) => {
+            match value {
+                Object(fields) => {
+                    let one: String = mcp_one(ctx, request, workspace, value);
+                    if len(one) == 0 {
+                        return mcp_accepted();
+                    }
+                    return mcp_answer(200, one);
+                }
+                List(items) => {
+                    if len(items) == 0 {
+                        return mcp_answer(400, mcp_error("null", 0 - 32600, "an empty batch"));
+                    }
+                    let mutable answers: [String] = [];
+                    let mutable i: Int = 0;
+                    while i < len(items) {
+                        let one: String = mcp_one(ctx, request, workspace, items[i]);
+                        if len(one) > 0 {
+                            let added: Int = push(answers, one);
+                        }
+                        i += 1;
+                    }
+                    if len(answers) == 0 {
+                        return mcp_accepted();
+                    }
+                    return mcp_answer(200, "[" + string_join(answers, ",") + "]");
+                }
+                Null => { }
+                Truth(b) => { }
+                Number(n) => { }
+                Text(s) => { }
+            }
+            return mcp_answer(400, mcp_error("null", 0 - 32600, "a JSON-RPC message is an object (or an"
+                + " array of them)"));
+        }
+    }
+}

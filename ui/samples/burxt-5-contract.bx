@@ -1,0 +1,17 @@
+// A function can say what it needs. `requires` is checked on every call,
+// so a bad call stops at the door instead of corrupting a balance.
+
+function withdraw(balance: Decimal<2>, amount: Decimal<2>) -> Decimal<2>
+    requires amount > $0.00
+    requires amount <= balance
+{
+    return balance - amount;
+}
+
+let opening: Decimal<2> = $120.00;
+let after:   Decimal<2> = withdraw(opening, $45.50);
+print("after the first withdrawal: " + to_string(after));
+
+// This one asks for more than is there. Run it and watch the contract refuse.
+let overdrawn: Decimal<2> = withdraw(after, $200.00);
+print("never printed: " + to_string(overdrawn));

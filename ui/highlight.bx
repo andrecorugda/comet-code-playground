@@ -1,0 +1,439 @@
+use "std/string.bx";
+
+// The editor's colours, decided in Burxt.
+//
+// A line becomes a list of `Run`s: a byte range and the class that paints it. The component draws one
+// `<span>` per run inside a `<pre>` that sits exactly under the textarea, so what is coloured is the
+// same text the visitor is typing, character for character. Nothing here changes a byte — a run only
+// says where a colour starts and stops — and that is what keeps the overlay aligned.
+//
+// Three languages share one walker per line and one STATE carried from line to line, because two
+// things span lines: a BMX comment (`<!-- … -->`) and a star section (`===bx … ===`).
+//
+//     state  0   BMX document text
+//            1   inside a BMX comment
+//            2   star: a `===bx` section, which is Burxt
+//            3   star: a `===style.*` section, which is CSS
+//            4   star: a BMX comment inside the document part
+//
+// Burxt on its own never carries state: its comments and strings end with the line.
+
+class Run {
+    start: Int,
+    end: Int,
+    cls: String,
+}
+
+pure function hl_is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+
+pure function hl_is_ident_start(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+pure function hl_is_ident(b: Int) -> Bool {
+    return hl_is_ident_start(b) || hl_is_digit(b);
+}
+
+pure function hl_is_upper(b: Int) -> Bool {
+    return b >= 65 && b <= 90;
+}
+
+// A run. An empty one is harmless — `row_of` skips anything that covers no bytes.
+pure function rn(start: Int, end: Int, cls: String) -> Run {
+    return Run { start: start, end: end, cls: cls };
+}
+
+pure function joined(a: [Run], b: [Run]) -> [Run] allocates {
+    let mutable out: [Run] = [];
+    for r in a { let x: Int = push(out, r); }
+    for r in b { let y: Int = push(out, r); }
+    return out;
+}
+
+// ---- Burxt -------------------------------------------------------------------------------------
+
+pure function bx_word_class(w: String) -> String {
+    if w == "if" || w == "else" || w == "while" || w == "match" || w == "return" || w == "for"
+        || w == "in" || w == "break" || w == "continue" || w == "tail" {
+        return "k";
+    }
+    if w == "let" || w == "mutable" || w == "function" || w == "class" || w == "enum"
+        || w == "interface" || w == "implement" || w == "implements" || w == "const"
+        || w == "external" || w == "region" || w == "use" || w == "is" || w == "dynamic"
+        || w == "private" || w == "public" || w == "as" {
+        return "k";
+    }
+    if w == "pure" || w == "allocates" || w == "touches" || w == "requires" || w == "ensures"
+        || w == "decreases" || w == "old" {
+        return "m";
+    }
+    if w == "true" || w == "false" {
+        return "c";
+    }
+    if w == "Int" || w == "Bool" || w == "String" || w == "Decimal" || w == "CInt" || w == "CDouble"
+        || w == "CPointer" || w == "RoundHalfEven" || w == "RoundHalfUp" {
+        return "t";
+    }
+    if w == "print" || w == "len" || w == "push" || w == "to_string" || w == "byte_at"
+        || w == "substring" || w == "divide_floor" || w == "divide_toward_zero" || w == "remainder"
+        || w == "exit" || w == "read_file" || w == "write_file" {
+        return "b";
+    }
+    let first: Int = byte_at(w, 0);
+    if hl_is_upper(first) {
+        return "t";
+    }
+    return "";
+}
+
+// One line of Burxt, from `from` to the end. `base` is added to every position so a caller can colour
+// the Burxt that sits inside a BMX head (`on:click=Msg.Add`) with the same rules.
+pure function bx_runs_from(line: String, from: Int) -> [Run] allocates {
+    let mutable out: [Run] = [];
+    let n: Int = len(line);
+    let mutable i: Int = from;
+    let mutable after_decl: Bool = false;
+    while i < n {
+        let b: Int = byte_at(line, i);
+        if b == 47 && i + 1 < n && byte_at(line, i + 1) == 47 {
+            let c: Int = push(out, rn(i, n, "co"));
+            return out;
+        }
+        if b == 34 {
+            // A string, with its escapes and `{ … }` interpolations picked out.
+            let mutable j: Int = i + 1;
+            let mutable seg: Int = i;
+            let mutable closed: Bool = false;
+            while j < n && !closed {
+                let c: Int = byte_at(line, j);
+                if c == 92 {
+                    let s1: Int = push(out, rn(seg, j, "s"));
+                    let mutable stop: Int = j + 2;
+                    if stop > n { stop = n; }
+                    let s2: Int = push(out, rn(j, stop, "e"));
+                    j = stop;
+                    seg = j;
+                } else if c == 123 {
+                    let s3: Int = push(out, rn(seg, j, "s"));
+                    let mutable k: Int = j + 1;
+                    while k < n && byte_at(line, k) != 125 && byte_at(line, k) != 34 { k += 1; }
+                    if k < n && byte_at(line, k) == 125 { k += 1; }
+                    let s4: Int = push(out, rn(j, k, "e"));
+                    j = k;
+                    seg = j;
+                } else if c == 34 {
+                    j += 1;
+                    closed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            let s5: Int = push(out, rn(seg, j, "s"));
+            i = j;
+            after_decl = false;
+        } else if b == 36 && i + 1 < n && hl_is_digit(byte_at(line, i + 1)) {
+            let mutable j: Int = i + 1;
+            while j < n && (hl_is_digit(byte_at(line, j)) || byte_at(line, j) == 46) { j += 1; }
+            let d: Int = push(out, rn(i, j, "n"));
+            i = j;
+        } else if hl_is_digit(b) {
+            let mutable j: Int = i;
+            while j < n && (hl_is_digit(byte_at(line, j)) || byte_at(line, j) == 46 || byte_at(line, j) == 95) {
+                j += 1;
+            }
+            if j < n && byte_at(line, j) == 37 { j += 1; }
+            let d2: Int = push(out, rn(i, j, "n"));
+            i = j;
+        } else if hl_is_ident_start(b) {
+            let mutable j: Int = i;
+            while j < n && hl_is_ident(byte_at(line, j)) { j += 1; }
+            let w: String = substring(line, i, j - i);
+            let mutable cls: String = bx_word_class(w);
+            if after_decl {
+                cls = "f";
+                if hl_is_upper(byte_at(w, 0)) { cls = "t"; }
+            } else if cls == "" {
+                // A name followed by `(` is a call or a definition.
+                let mutable k: Int = j;
+                while k < n && byte_at(line, k) == 32 { k += 1; }
+                if k < n && byte_at(line, k) == 40 { cls = "f"; }
+            }
+            let w2: Int = push(out, rn(i, j, cls));
+            after_decl = w == "function" || w == "class" || w == "enum" || w == "interface";
+            i = j;
+        } else {
+            if b != 32 && b != 9 { after_decl = false; }
+            i += 1;
+        }
+    }
+    return out;
+}
+
+pure function bx_runs(line: String) -> [Run] allocates {
+    return bx_runs_from(line, 0);
+}
+
+// ---- CSS (inside a star `===style.*` section) ----------------------------------------------------
+
+pure function css_runs(line: String) -> [Run] allocates {
+    let mutable out: [Run] = [];
+    let n: Int = len(line);
+    let selector: Bool = string_contains(line, "\{") || !string_contains(line, ":");
+    let mutable i: Int = 0;
+    while i < n {
+        let b: Int = byte_at(line, i);
+        if b == 47 && i + 1 < n && byte_at(line, i + 1) == 42 {
+            let mutable j: Int = string_find_from(line, "*/", i + 2);
+            if j < 0 { j = n; } else { j = j + 2; }
+            let c: Int = push(out, rn(i, j, "co"));
+            i = j;
+        } else if b == 34 || b == 39 {
+            let mutable j: Int = i + 1;
+            while j < n && byte_at(line, j) != b { j += 1; }
+            if j < n { j += 1; }
+            let s: Int = push(out, rn(i, j, "s"));
+            i = j;
+        } else if b == 64 {
+            let mutable j: Int = i + 1;
+            while j < n && (hl_is_ident(byte_at(line, j)) || byte_at(line, j) == 45) { j += 1; }
+            let k: Int = push(out, rn(i, j, "k"));
+            i = j;
+        } else if (b == 46 || b == 35) && selector && i + 1 < n && hl_is_ident_start(byte_at(line, i + 1)) {
+            let mutable j: Int = i + 1;
+            while j < n && (hl_is_ident(byte_at(line, j)) || byte_at(line, j) == 45) { j += 1; }
+            let t: Int = push(out, rn(i, j, "t"));
+            i = j;
+        } else if b == 35 || hl_is_digit(b) {
+            let mutable j: Int = i + 1;
+            while j < n && (hl_is_ident(byte_at(line, j)) || byte_at(line, j) == 46 || byte_at(line, j) == 37) {
+                j += 1;
+            }
+            let d: Int = push(out, rn(i, j, "n"));
+            i = j;
+        } else if hl_is_ident_start(b) || b == 45 {
+            let mutable j: Int = i;
+            while j < n && (hl_is_ident(byte_at(line, j)) || byte_at(line, j) == 45) { j += 1; }
+            let mutable k: Int = j;
+            while k < n && byte_at(line, k) == 32 { k += 1; }
+            let mutable cls: String = "";
+            if !selector && k < n && byte_at(line, k) == 58 { cls = "a"; }
+            if selector { cls = "x"; }
+            let w: Int = push(out, rn(i, j, cls));
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// ---- BMX -----------------------------------------------------------------------------------------
+
+// `{{ … }}` and inline Markdown, from `from` to `to`.
+pure function bmx_inline(line: String, from: Int, to: Int) -> [Run] allocates {
+    let mutable out: [Run] = [];
+    let mutable i: Int = from;
+    while i < to {
+        if string_matches_at(line, "\{\{", i) {
+            let mutable j: Int = string_find_from(line, "\}\}", i + 2);
+            if j < 0 || j + 2 > to { j = to; } else { j = j + 2; }
+            let a: Int = push(out, rn(i, j, "v"));
+            i = j;
+        } else if string_matches_at(line, "**", i) {
+            let mutable j: Int = string_find_from(line, "**", i + 2);
+            if j < 0 || j + 2 > to { i += 2; } else {
+                let b: Int = push(out, rn(i, j + 2, "st"));
+                i = j + 2;
+            }
+        } else if byte_at(line, i) == 96 {
+            let mutable j: Int = string_find_from(line, "`", i + 1);
+            if j < 0 || j + 1 > to { i += 1; } else {
+                let c: Int = push(out, rn(i, j + 1, "s"));
+                i = j + 1;
+            }
+        } else if byte_at(line, i) == 91 || (byte_at(line, i) == 33 && i + 1 < to && byte_at(line, i + 1) == 91) {
+            // `[text](url)` and `![alt](src)`.
+            let close: Int = string_find_from(line, "](", i);
+            let mutable end: Int = 0 - 1;
+            if close > 0 { end = string_find_from(line, ")", close + 2); }
+            if close < 0 || end < 0 || end + 1 > to { i += 1; } else {
+                let d: Int = push(out, rn(i, close + 1, "l"));
+                let e: Int = push(out, rn(close + 1, end + 1, "u"));
+                i = end + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// A block head: `:name: attr=value other="two words" on:click=Msg.Go -> [x] body :!name:`.
+pure function bmx_head(line: String, from: Int) -> [Run] allocates {
+    let mutable out: [Run] = [];
+    let n: Int = len(line);
+    let mutable i: Int = from;
+    while i < n {
+        let b: Int = byte_at(line, i);
+        if b == 58 && i + 2 < n && byte_at(line, i + 1) == 33 {
+            // An inline closer `:!name:` ends the head.
+            let mutable j: Int = i + 2;
+            while j < n && (hl_is_ident(byte_at(line, j)) || byte_at(line, j) == 45) { j += 1; }
+            if j < n && byte_at(line, j) == 58 { j += 1; }
+            let c: Int = push(out, rn(i, j, "k"));
+            i = j;
+        } else if string_matches_at(line, "\{\{", i) {
+            let mutable j: Int = string_find_from(line, "\}\}", i + 2);
+            if j < 0 { j = n; } else { j = j + 2; }
+            let v: Int = push(out, rn(i, j, "v"));
+            i = j;
+        } else if string_matches_at(line, "on:", i) && (i == from || byte_at(line, i - 1) == 32) {
+            // A handler runs to the end of the line, and it is Burxt.
+            let mutable j: Int = i + 3;
+            while j < n && byte_at(line, j) != 61 && byte_at(line, j) != 32 { j += 1; }
+            let a: Int = push(out, rn(i, j, "a"));
+            if j < n && byte_at(line, j) == 61 {
+                // Stop the handler at an inline closer so `:!button:` still reads as structure.
+                let closer: Int = string_find_from(line, " :!", j);
+                let mutable stop: Int = n;
+                if closer > 0 { stop = closer; }
+                let part: String = substring(line, 0, stop);
+                let inner: [Run] = bx_runs_from(part, j + 1);
+                for r in inner { let rr: Int = push(out, r); }
+                i = stop;
+            } else {
+                i = j;
+            }
+        } else if hl_is_ident_start(b) {
+            let mutable j: Int = i;
+            while j < n && (hl_is_ident(byte_at(line, j)) || byte_at(line, j) == 45 || byte_at(line, j) == 58) {
+                j += 1;
+            }
+            if j < n && byte_at(line, j) == 61 {
+                let a2: Int = push(out, rn(i, j, "a"));
+                let mutable k: Int = j + 1;
+                if k < n && byte_at(line, k) == 34 {
+                    let mutable e: Int = k + 1;
+                    while e < n && byte_at(line, e) != 34 { e += 1; }
+                    if e < n { e += 1; }
+                    let s: Int = push(out, rn(k, e, "s"));
+                    k = e;
+                } else if k < n && byte_at(line, k) == 123 {
+                    let mutable depth: Int = 0;
+                    let mutable e: Int = k;
+                    let mutable done: Bool = false;
+                    while e < n && !done {
+                        if byte_at(line, e) == 123 { depth += 1; }
+                        if byte_at(line, e) == 125 {
+                            depth -= 1;
+                            if depth == 0 { done = true; }
+                        }
+                        e += 1;
+                    }
+                    let v2: Int = push(out, rn(k, e, "v"));
+                    k = e;
+                } else {
+                    let mutable e: Int = k;
+                    while e < n && byte_at(line, e) != 32 && byte_at(line, e) != 44 { e += 1; }
+                    let s2: Int = push(out, rn(k, e, "s"));
+                    k = e;
+                }
+                i = k;
+            } else {
+                let w: Int = push(out, rn(i, j, "a"));
+                i = j;
+            }
+        } else if string_matches_at(line, "->", i) {
+            let p: Int = push(out, rn(i, i + 2, "p"));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// One line of BMX. Answers the state the NEXT line starts in, and writes this line's runs into `out`.
+// `comment_state` is the number this caller uses for "inside a comment": 1 for BMX, 4 inside star.
+pure function bmx_line(line: String, state: Int, comment_state: Int, plain_state: Int) -> Lexed allocates {
+    let mutable out: [Run] = [];
+    let n: Int = len(line);
+    let mutable i: Int = 0;
+    if state == comment_state {
+        let end: Int = string_find(line, "-->");
+        if end < 0 {
+            let c: Int = push(out, rn(0, n, "co"));
+            return Lexed { runs: out, next: comment_state };
+        }
+        let c2: Int = push(out, rn(0, end + 3, "co"));
+        return Lexed { runs: out, next: plain_state };
+    }
+    while i < n && (byte_at(line, i) == 32 || byte_at(line, i) == 9) { i += 1; }
+    if string_matches_at(line, "<!--", i) {
+        let end: Int = string_find_from(line, "-->", i + 4);
+        if end < 0 {
+            let c3: Int = push(out, rn(i, n, "co"));
+            return Lexed { runs: out, next: comment_state };
+        }
+        let c4: Int = push(out, rn(i, end + 3, "co"));
+        return Lexed { runs: out, next: plain_state };
+    }
+    if i < n && byte_at(line, i) == 58 {
+        // `:name:` or `:!name:`
+        let mutable j: Int = i + 1;
+        if j < n && byte_at(line, j) == 33 { j += 1; }
+        while j < n && (hl_is_ident(byte_at(line, j)) || byte_at(line, j) == 45) { j += 1; }
+        if j < n && byte_at(line, j) == 58 && j > i + 1 {
+            let k: Int = push(out, rn(i, j + 1, "k"));
+            return Lexed { runs: joined(out, bmx_head(line, j + 1)), next: plain_state };
+        }
+    }
+    if i < n && byte_at(line, i) == 35 {
+        let mutable j: Int = i;
+        while j < n && byte_at(line, j) == 35 { j += 1; }
+        if j < n && byte_at(line, j) == 32 {
+            let hd: Int = push(out, rn(i, j, "p"));
+            let hx: Int = push(out, rn(j, n, "h"));
+            return Lexed { runs: out, next: plain_state };
+        }
+    }
+    if i + 1 < n && (byte_at(line, i) == 45 || byte_at(line, i) == 42 || byte_at(line, i) == 62) && byte_at(line, i + 1) == 32 {
+        let li: Int = push(out, rn(i, i + 1, "p"));
+        i += 1;
+    }
+    return Lexed { runs: joined(out, bmx_inline(line, i, n)), next: plain_state };
+}
+
+// ---- the three languages, a line at a time --------------------------------------------------------
+
+class Lexed {
+    runs: [Run],
+    next: Int,
+}
+
+pure function lex_line(lang: String, line: String, state: Int) -> Lexed allocates {
+    let mutable out: [Run] = [];
+    if lang == "burxt" {
+        return Lexed { runs: bx_runs_from(line, 0), next: 0 };
+    }
+    if lang == "bmx" {
+        return bmx_line(line, state, 1, 0);
+    }
+    // star: a fence switches the section, whatever state we were in.
+    if string_starts_with(line, "===") {
+        let rest: String = string_trim(substring(line, 3, len(line) - 3));
+        let f: Int = push(out, rn(0, len(line), "k"));
+        if rest == "bx" { return Lexed { runs: out, next: 2 }; }
+        if string_starts_with(rest, "style") { return Lexed { runs: out, next: 3 }; }
+        return Lexed { runs: out, next: 0 };
+    }
+    if state == 2 {
+        return Lexed { runs: bx_runs_from(line, 0), next: 2 };
+    }
+    if state == 3 {
+        return Lexed { runs: css_runs(line), next: 3 };
+    }
+    return bmx_line(line, state, 4, 0);
+}

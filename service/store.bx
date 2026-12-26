@@ -1,0 +1,509 @@
+// What comet keeps on disk, and the one rule every piece of it follows: **workers share nothing but
+// the filesystem.**
+//
+// The server is pre-forked (`comet.bx`), so sixteen processes answer requests with no memory in common.
+// Anything that must be agreed between them — a rate-limit counter, an event sequence number, which
+// sandbox slots are taken — is a file, and every read-modify-write of one happens under `flock(2)`.
+//
+// **Why `flock` and not a lock directory or a pid file.** A lock that a crashed worker leaves behind is
+// the classic way a counter jams forever. A `flock` belongs to the open file, so the kernel releases it
+// when the process holding it dies, however it dies. That property is also what makes the sandbox slots
+// below honest: the run process holds its slot for exactly as long as it lives, and a run killed halfway
+// cannot leak one.
+//
+//     <data>/workspaces/<id>/created        unix seconds
+//     <data>/workspaces/<id>/seq            the last event number
+//     <data>/workspaces/<id>/lock           what `seq` is updated under
+//     <data>/workspaces/<id>/assets/<name>  uploaded images
+//     <data>/workspaces/<id>/events/<n>.json
+//     <data>/runs/<id>/                     a run's request and, once finished, result.json
+//     <data>/limits/<kind>-<ip>             a sliding window of timestamps, one per line
+//     <data>/slots/<n>                      a sandbox slot; held by `flock` for a run's lifetime
+//     <data>/<env>.json                     what provisioning recorded (unchanged from comet v1)
+use "std/files.bx";
+use "std/string.bx";
+use "std/json.bx";
+use "std/os.bx";
+use "std/time.bx";
+use "std/secure.bx";
+use "sandbox.bx";
+
+// `open(2)` and `flock(2)`, declared here because no standard module needs them yet. `close` is the
+// same declaration `std/net.bx` makes, so the two agree.
+external function open(path: String, flags: i32, mode: i32) -> CInt touches files;
+external function flock(fd: i32, operation: i32) -> CInt touches files;
+external function close(fd: i32) -> CInt touches network;
+
+// Linux values. O_RDWR | O_CREAT, and 0644.
+const STORE_OPEN_FLAGS: Int = 66;
+const STORE_OPEN_MODE: Int = 420;
+const STORE_LOCK_EX: Int = 2;
+const STORE_LOCK_NB: Int = 4;
+
+const ID_ALPHABET: String = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+// ---- JSON, written by hand where the shape is fixed --------------------------------------------
+
+pure function q(text: String) -> String allocates {
+    return "\"" + json_escape(text) + "\"";
+}
+
+pure function json_bool(b: Bool) -> String {
+    if b {
+        return "true";
+    }
+    return "false";
+}
+
+pure function error_json(why: String) -> String allocates {
+    return "\{\"error\":" + q(why) + "\}";
+}
+
+// ---- locks --------------------------------------------------------------------------------------
+
+// An exclusive lock on `path`, created if absent. Blocks until it is ours. Answers the descriptor to
+// hand to `unlock`, or -1 when the file cannot be opened at all.
+function lock(path: String) -> Int touches files, network {
+    let fd: Int = open(path, STORE_OPEN_FLAGS, STORE_OPEN_MODE);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    let got: Int = flock(fd, STORE_LOCK_EX);
+    if got != 0 {
+        let shut: Int = close(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+// The same, but refuses rather than waits. -1 when somebody else holds it.
+function try_lock(path: String) -> Int touches files, network {
+    let fd: Int = open(path, STORE_OPEN_FLAGS, STORE_OPEN_MODE);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    let got: Int = flock(fd, STORE_LOCK_EX + STORE_LOCK_NB);
+    if got != 0 {
+        let shut: Int = close(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+function unlock(fd: Int) -> Bool touches network {
+    if fd < 0 {
+        return false;
+    }
+    return close(fd) == 0;
+}
+
+// A small text file, or "" when it is absent. `file_read` ENDS THE PROGRAM on a missing file, and a
+// worker that dies because a workspace was cleaned up between two requests is not a worker.
+function read_or_empty(path: String) -> String touches files {
+    match file_read_maybe(path) {
+        Some(text) => { return text; }
+        None => { return ""; }
+    }
+}
+
+// Written beside the target and renamed over it, so a reader in another worker sees the old file or
+// the new one and never half of either.
+function write_atomically(path: String, text: String) -> Bool touches files, input {
+    let temp: String = path + ".partial-" + to_string(os_pid());
+    let wrote: Int = file_write(temp, text);
+    if wrote < 0 {
+        return false;
+    }
+    return file_move(temp, path);
+}
+
+// ---- identifiers --------------------------------------------------------------------------------
+
+// `count` characters of [a-z0-9] from the OS's entropy. The modulo bias over 36 is 4 parts in 256 per
+// character and changes nothing an attacker can use: the id is a capability only in that it is long.
+function random_id(count: Int) -> String touches input {
+    match secure_random_bytes(count) {
+        None => { return ""; }
+        Some(bytes) => {
+            let mutable out: String = "";
+            let mutable i: Int = 0;
+            while i < len(bytes) {
+                out = out + substring(ID_ALPHABET, remainder(bytes[i], 36), 1);
+                i += 1;
+            }
+            return out;
+        }
+    }
+}
+
+// Exactly `want` characters of [a-z0-9], so it is safe as a single path component.
+pure function is_id(text: String, want: Int) -> Bool {
+    if len(text) != want {
+        return false;
+    }
+    let mutable i: Int = 0;
+    while i < len(text) {
+        let b: Int = byte_at(text, i);
+        let digit: Bool = b >= 48 && b <= 57;
+        let lower: Bool = b >= 97 && b <= 122;
+        if !digit && !lower {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+const WORKSPACE_ID_LENGTH: Int = 12;
+const RUN_ID_LENGTH: Int = 16;
+
+// ---- the data directory -------------------------------------------------------------------------
+
+class Store { root: String }
+
+function store_open(root: String) -> Store touches commands, files {
+    let a: Bool = file_make_directory(root + "/workspaces");
+    let b: Bool = file_make_directory(root + "/runs");
+    let c: Bool = file_make_directory(root + "/limits");
+    let d: Bool = file_make_directory(root + "/slots");
+    return Store { root: root };
+}
+
+pure function workspace_dir(store: Store, id: String) -> String allocates {
+    return store.root + "/workspaces/" + id;
+}
+
+pure function run_dir(store: Store, id: String) -> String allocates {
+    return store.root + "/runs/" + id;
+}
+
+function workspace_exists(store: Store, id: String) -> Bool touches files {
+    if !is_id(id, WORKSPACE_ID_LENGTH) {
+        return false;
+    }
+    return file_is_directory(workspace_dir(store, id));
+}
+
+function workspace_create(store: Store) -> String touches files, commands, input, clock {
+    let mutable tries: Int = 0;
+    while tries < 8 {
+        let id: String = random_id(WORKSPACE_ID_LENGTH);
+        if len(id) == WORKSPACE_ID_LENGTH && !file_is_directory(workspace_dir(store, id)) {
+            let dir: String = workspace_dir(store, id);
+            let a: Bool = file_make_directory(dir + "/assets");
+            let b: Bool = file_make_directory(dir + "/events");
+            let c: Int = file_write(dir + "/created", to_string(os_now()));
+            let d: Int = file_write(dir + "/seq", "0");
+            if a && b && c >= 0 && d >= 0 {
+                return id;
+            }
+            return "";
+        }
+        tries += 1;
+    }
+    return "";
+}
+
+function event_count(store: Store, id: String) -> Int touches files {
+    return string_to_int(string_trim(read_or_empty(workspace_dir(store, id) + "/seq")), 0);
+}
+
+// ---- assets -------------------------------------------------------------------------------------
+
+const ASSET_MAX_BYTES: Int = 2097152;
+const ASSET_MAX_COUNT: Int = 20;
+
+// The content type an asset is SERVED with, decided by its extension — never by what the uploader
+// claimed — so a name is a promise about how the browser will treat the bytes. "" for anything that
+// is not an image this playground accepts.
+pure function asset_type(name: String) -> String {
+    if string_ends_with(name, ".png") { return "image/png"; }
+    if string_ends_with(name, ".jpg") { return "image/jpeg"; }
+    if string_ends_with(name, ".jpeg") { return "image/jpeg"; }
+    if string_ends_with(name, ".gif") { return "image/gif"; }
+    if string_ends_with(name, ".webp") { return "image/webp"; }
+    if string_ends_with(name, ".svg") { return "image/svg+xml"; }
+    return "";
+}
+
+// `[a-z0-9._-]{1,64}` with an image extension, and not starting with a dot. **The leading dot is
+// refused on purpose**: uploads are written to a dot-named temporary and renamed, and a listing skips
+// dot-names, so an asset called `.x.png` would be one nobody could see.
+pure function asset_name_ok(name: String) -> Bool {
+    if len(name) < 1 || len(name) > 64 {
+        return false;
+    }
+    if byte_at(name, 0) == 46 {
+        return false;
+    }
+    let mutable i: Int = 0;
+    while i < len(name) {
+        let b: Int = byte_at(name, i);
+        let digit: Bool = b >= 48 && b <= 57;
+        let lower: Bool = b >= 97 && b <= 122;
+        let mark: Bool = b == 46 || b == 95 || b == 45;
+        if !digit && !lower && !mark {
+            return false;
+        }
+        i += 1;
+    }
+    return len(asset_type(name)) > 0;
+}
+
+pure function asset_json(id: String, name: String, bytes: Int) -> String allocates {
+    return "\{\"name\":" + q(name) + ",\"url\":" + q("/w/" + id + "/assets/" + name)
+        + ",\"bytes\":" + to_string(bytes) + ",\"type\":" + q(asset_type(name)) + "\}";
+}
+
+// The names of a workspace's assets, in `ls` order. Dot-names are uploads in flight.
+function asset_names(store: Store, id: String) -> [String] touches commands, files, input {
+    let mutable out: [String] = [];
+    match file_list_directory(workspace_dir(store, id) + "/assets") {
+        None => { return out; }
+        Some(names) => {
+            let mutable i: Int = 0;
+            while i < len(names) {
+                let name: String = string_trim(names[i]);
+                if len(name) > 0 && byte_at(name, 0) != 46 && asset_name_ok(name) {
+                    let added: Int = push(out, name);
+                }
+                i += 1;
+            }
+            return out;
+        }
+    }
+}
+
+function assets_json(store: Store, id: String) -> String touches commands, files, input {
+    let names: [String] = asset_names(store, id);
+    let mutable out: String = "[";
+    let mutable i: Int = 0;
+    while i < len(names) {
+        if i > 0 {
+            out = out + ",";
+        }
+        match file_size(workspace_dir(store, id) + "/assets/" + names[i]) {
+            Some(n) => { out = out + asset_json(id, names[i], n); }
+            None => { out = out + asset_json(id, names[i], 0); }
+        }
+        i += 1;
+    }
+    return out + "]";
+}
+
+// ---- events -------------------------------------------------------------------------------------
+
+const EVENTS_KEPT: Int = 500;
+const EVENTS_PER_PAGE: Int = 50;
+
+function now_iso() -> String touches clock {
+    return time_format_iso(time_from_unix(os_now()));
+}
+
+// **The one place an event is written.** Every check or run made with a workspace — by the page or,
+// later, by a visitor's agent over MCP — arrives here, so the feed cannot disagree with what happened.
+//
+// `result` is already JSON (a Run, a CheckResult, or `null`), and is embedded as it is.
+// Answers the event's number, or -1 when the workspace does not exist.
+function record_event(store: Store, workspace: String, kind: String, lang: String, source: String,
+        result: String, by: String) -> Int touches files, input, clock, network {
+    if !workspace_exists(store, workspace) {
+        return 0 - 1;
+    }
+    let dir: String = workspace_dir(store, workspace);
+    let fd: Int = lock(dir + "/lock");
+    if fd < 0 {
+        return 0 - 1;
+    }
+    let n: Int = string_to_int(string_trim(read_or_empty(dir + "/seq")), 0) + 1;
+    let mutable body: String = result;
+    if len(string_trim(body)) == 0 {
+        body = "null";
+    }
+    let event: String = "\{\"n\":" + to_string(n) + ",\"kind\":" + q(kind) + ",\"lang\":" + q(lang)
+        + ",\"source\":" + q(source) + ",\"result\":" + body + ",\"by\":" + q(by)
+        + ",\"at\":" + q(now_iso()) + "\}";
+    let wrote: Bool = write_atomically(dir + "/events/" + to_string(n) + ".json", event);
+    let counted: Bool = write_atomically(dir + "/seq", to_string(n));
+    if n > EVENTS_KEPT {
+        let gone: Bool = file_delete(dir + "/events/" + to_string(n - EVENTS_KEPT) + ".json");
+    }
+    let released: Bool = unlock(fd);
+    if !wrote || !counted {
+        return 0 - 1;
+    }
+    return n;
+}
+
+// `{"events":[...], "next":N}` — the events numbered after `after`, at most fifty. `next` is the value
+// to pass as `after` on the following poll: the last event returned, or `after` itself when nothing is
+// new. A client that asks with an `after` beyond the end (a workspace that was cleaned up and
+// recreated) is told the real end, so it does not wait forever for numbers that will never come.
+function events_json(store: Store, workspace: String, after: Int) -> String touches files {
+    let dir: String = workspace_dir(store, workspace);
+    let seq: Int = string_to_int(string_trim(read_or_empty(dir + "/seq")), 0);
+    let mutable from: Int = after + 1;
+    if from < 1 {
+        from = 1;
+    }
+    if from < seq - EVENTS_KEPT + 1 {
+        from = seq - EVENTS_KEPT + 1;
+    }
+    let mutable next: Int = after;
+    if next > seq {
+        next = seq;
+    }
+    if next < 0 {
+        next = 0;
+    }
+    let mutable out: String = "\{\"events\":[";
+    let mutable shown: Int = 0;
+    let mutable n: Int = from;
+    while n <= seq && shown < EVENTS_PER_PAGE {
+        match file_read_maybe(dir + "/events/" + to_string(n) + ".json") {
+            Some(text) => {
+                if shown > 0 {
+                    out = out + ",";
+                }
+                out = out + text;
+                shown += 1;
+            }
+            None => { }
+        }
+        next = n;
+        n += 1;
+    }
+    return out + "],\"next\":" + to_string(next) + "\}";
+}
+
+// ---- rate limits --------------------------------------------------------------------------------
+
+// The address as a filename: anything outside `[0-9a-f.:]` becomes `_`, and it is cut at 45, the
+// longest an IPv6 address can be written. An `x-forwarded-for` is a header a client can type, so it is
+// sanitised like any other input before it reaches a path.
+pure function address_key(ip: String) -> String allocates {
+    let mutable out: String = "";
+    let mutable i: Int = 0;
+    while i < len(ip) && i < 45 {
+        let b: Int = byte_at(ip, i);
+        let digit: Bool = b >= 48 && b <= 57;
+        let hex: Bool = b >= 97 && b <= 102;
+        let upper_hex: Bool = b >= 65 && b <= 70;
+        if digit || hex || b == 46 || b == 58 {
+            out = out + substring(ip, i, 1);
+        } else {
+            if upper_hex {
+                out = out + substring(ip, i, 1);
+            } else {
+                out = out + "_";
+            }
+        }
+        i += 1;
+    }
+    if len(out) == 0 {
+        return "unknown";
+    }
+    return out;
+}
+
+// One hit against a sliding window. Answers 0 when it is allowed (and counts it), otherwise how many
+// seconds until the oldest hit in the window falls out of it.
+//
+// **A sliding window, not a fixed one, and the difference is a test that would otherwise flake.** A
+// fixed per-minute bucket lets 20 runs land in second 59 and 20 more in second 61 — forty in two
+// seconds — and a suite asserting "the 21st inside a minute is refused" passes or fails depending on
+// which second it started in. The file holds the timestamps of the hits still inside the window, at
+// most `limit` of them, so the rule is exactly the sentence.
+function limit_hit(store: Store, kind: String, ip: String, limit: Int, window: Int) -> Int
+        touches files, input, clock, network {
+    let path: String = store.root + "/limits/" + kind + "-" + address_key(ip);
+    let fd: Int = lock(path + ".lock");
+    if fd < 0 {
+        // A limit that cannot be counted is not enforced, and saying so is better than refusing every
+        // visitor because a disk filled up.
+        return 0;
+    }
+    let now: Int = os_now();
+    let lines: [String] = string_lines(read_or_empty(path));
+    let mutable kept: [Int] = [];
+    let mutable i: Int = 0;
+    while i < len(lines) {
+        let at: Int = string_to_int(string_trim(lines[i]), 0 - 1);
+        if at >= 0 && at > now - window {
+            let added: Int = push(kept, at);
+        }
+        i += 1;
+    }
+    if len(kept) >= limit {
+        let wait: Int = kept[0] + window - now;
+        let released: Bool = unlock(fd);
+        if wait < 1 {
+            return 1;
+        }
+        return wait;
+    }
+    let mutable text: String = "";
+    let mutable k: Int = 0;
+    while k < len(kept) {
+        text = text + to_string(kept[k]) + "\n";
+        k += 1;
+    }
+    text = text + to_string(now) + "\n";
+    let wrote: Int = file_write(path, text);
+    let released: Bool = unlock(fd);
+    return 0;
+}
+
+// ---- sandbox slots ------------------------------------------------------------------------------
+
+// A free slot's lock, held, or -1 when every one is taken. The caller passes the descriptor on to
+// whatever process does the run: the lock lives exactly as long as some process holds it open.
+function slot_acquire(store: Store, slots: Int) -> Int touches files, network {
+    let mutable i: Int = 0;
+    while i < slots {
+        let fd: Int = try_lock(store.root + "/slots/" + to_string(i));
+        if fd >= 0 {
+            return fd;
+        }
+        i += 1;
+    }
+    return 0 - 1;
+}
+
+// ---- cleaning up --------------------------------------------------------------------------------
+
+// Runs older than a day, workspaces older than a day that hold no assets and have had no event for a
+// day, and rate-limit windows nobody has touched for two hours.
+//
+// **`find -mindepth 1 -maxdepth 1` under a path this file built**, never a computed path handed to
+// `rm -rf` on its own. The data directory is checked to be non-empty first: `rm -rf "" /runs/*` is
+// the failure this shape exists to make unwritable.
+function cleanup(store: Store) -> Int touches commands, files, input, clock {
+    if len(store.root) == 0 {
+        return 0;
+    }
+    let runs: Capture = os_capture_status("find " + quoted(store.root + "/runs")
+        + " -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec rm -rf \{\} + 2>/dev/null");
+    let limits: Capture = os_capture_status("find " + quoted(store.root + "/limits")
+        + " -mindepth 1 -maxdepth 1 -type f -mmin +120 -delete 2>/dev/null");
+    let old: Capture = os_capture_status("find " + quoted(store.root + "/workspaces")
+        + " -mindepth 1 -maxdepth 1 -type d -mmin +1440 2>/dev/null");
+    let candidates: [String] = string_lines(old.output);
+    let mutable removed: Int = 0;
+    let mutable i: Int = 0;
+    while i < len(candidates) {
+        let dir: String = string_trim(candidates[i]);
+        let slash: Int = string_rfind(dir, "/");
+        let id: String = substring(dir, slash + 1, len(dir) - slash - 1);
+        if is_id(id, WORKSPACE_ID_LENGTH) && len(asset_names(store, id)) == 0 {
+            let recent: Capture = os_capture_status("find " + quoted(dir) + " -mmin -1440 -type f"
+                + " 2>/dev/null | head -1");
+            if len(string_trim(recent.output)) == 0 {
+                let gone: Capture = os_capture_status("rm -rf " + quoted(workspace_dir(store, id)));
+                removed += 1;
+            }
+        }
+        i += 1;
+    }
+    return removed;
+}

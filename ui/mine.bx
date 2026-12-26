@@ -1,0 +1,83 @@
+use "std/string.bx";
+use "std/json.bx";
+use "./wire.bx";
+
+// The visitor's own samples, kept in this browser: a name, the language and the code (and, for BMX,
+// its values). No account and no server: they live in the same saved state as the editor.
+
+class Mine {
+    id: String,
+    lang: String,
+    name: String,
+    source: String,
+    values: String,
+}
+
+pure function mine_json(list: [Mine]) -> Json allocates {
+    let mutable rows: [Json] = [];
+    for s in list {
+        let mutable f: [Field] = [];
+        let a: Int = push(f, json_field("id", json_text(s.id)));
+        let b: Int = push(f, json_field("lang", json_text(s.lang)));
+        let c: Int = push(f, json_field("name", json_text(s.name)));
+        let d: Int = push(f, json_field("source", json_text(s.source)));
+        let e: Int = push(f, json_field("values", json_text(s.values)));
+        let r: Int = push(rows, json_object(f));
+    }
+    return json_list(rows);
+}
+
+pure function mine_in(v: Json, name: String) -> [Mine] allocates {
+    let mutable out: [Mine] = [];
+    let rows: [Json] = jlist(v, name);
+    for r in rows {
+        let id: String = jtext(r, "id");
+        if len(id) > 0 {
+            let a: Int = push(out, Mine { id: id, lang: jtext(r, "lang"), name: jtext(r, "name"),
+                source: jtext(r, "source"), values: jtext(r, "values") });
+        }
+    }
+    return out;
+}
+
+pure function mine_of(list: [Mine], lang: String) -> [Mine] allocates {
+    let mutable out: [Mine] = [];
+    for s in list { if s.lang == lang { let a: Int = push(out, s); } }
+    return out;
+}
+
+pure function mine_named(list: [Mine], id: String) -> Option<Mine> {
+    for s in list { if s.id == id { return Option.Some(s); } }
+    return Option.None;
+}
+
+pure function mine_without(list: [Mine], id: String) -> [Mine] allocates {
+    let mutable out: [Mine] = [];
+    for s in list { if s.id != id { let a: Int = push(out, s); } }
+    return out;
+}
+
+pure function mine_renamed(list: [Mine], id: String, name: String) -> [Mine] allocates {
+    let mutable out: [Mine] = [];
+    for s in list {
+        if s.id == id {
+            let a: Int = push(out, Mine { id: s.id, lang: s.lang, name: name, source: s.source, values: s.values });
+        } else {
+            let b: Int = push(out, s);
+        }
+    }
+    return out;
+}
+
+// A name a person typed, made fit to show: trimmed, one line, at most 60 characters. Empty stays
+// empty, so the caller can say "give it a name" rather than saving "Untitled" behind their back.
+pure function tidy_name(text: String) -> String allocates {
+    let mutable t: String = string_trim(string_replace(string_replace(text, "\n", " "), "\t", " "));
+    if len(t) > 60 {
+        // Cut on a character boundary: a UTF-8 continuation byte is 0b10xxxxxx.
+        let mutable at: Int = 60;
+        while at > 0 && byte_at(t, at) >= 128 && byte_at(t, at) < 192 { at -= 1; }
+        t = string_trim(substring(t, 0, at));
+    }
+    return t;
+}

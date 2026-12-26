@@ -1,124 +1,34 @@
 <!doctype html>
+<!-- not-burxt: platform — the page a browser opens. It holds the stylesheet and star's own mount call, nothing of comet's: the interface is the star component in playground.wasm, and app.js and reconcile.js are star-burxt's published driver, unmodified. -->
+<html lang="en">
+<head>
 <meta charset="utf-8">
-<title>comet — a code playground you can embed</title>
-<link rel="stylesheet" href="./vendor/bootstrap.min.css">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>comet — write, check and run Burxt, BMX and star</title>
+<meta name="description" content="A code playground for the Burxt family. See errors as you type, run programs in a sandbox, preview documents and components live, start from graded samples, and let your own AI agent work alongside you.">
+<meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161618" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3CradialGradient id='g' cx='.38' cy='.38'%3E%3Cstop offset='0' stop-color='%23ffb48c'/%3E%3Cstop offset='.62' stop-color='%23e8512a'/%3E%3C/radialGradient%3E%3C/defs%3E%3Cpath d='M3 22 17 13' stroke='%23e8512a' stroke-opacity='.45' stroke-width='6' stroke-linecap='round'/%3E%3Ccircle cx='21' cy='11' r='8' fill='url(%23g)'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="./comet.css">
-<style>
-  body { padding: 1.5rem; max-width: 76rem; margin: 0 auto; }
-  h1 { font-size: 1.05rem; font-weight: 600; margin: 0 0 .2rem; }
-  .sub { font-size: .85rem; margin: 0 0 1rem; }
-</style>
-
-<h1>comet</h1>
-<p class="sub text-body-secondary">An embeddable code playground. Everything runs in this page — nothing is uploaded.</p>
-
-<div id="root">loading…</div>
-
-<footer>Powered by <a href="https://star.burxt-lang.org">star-burxt</a></footer>
-
-<script>
-  // **A module that fails to LOAD never enters its own try/catch**, so the page could not report the
-  // one failure most likely to happen while it is being built — a bad import, a syntax error, a 404.
-  // This runs as a classic script, before the module, and catches what the module cannot.
-  window.__cometReport = (outcome) => {
-    try {
-      navigator.sendBeacon('/report', JSON.stringify(outcome))
-        || fetch('/report', { method: 'POST', body: JSON.stringify(outcome) });
-    } catch (e) { /* nothing left to report with */ }
-  };
-  window.addEventListener('error', (e) => {
-    window.__cometReport({ mounted: false,
-      error: 'before the module ran: ' + (e.message || 'load error')
-             + (e.filename ? ' (' + e.filename + ':' + e.lineno + ')' : '') });
-  });
-  window.addEventListener('unhandledrejection', (e) => {
-    window.__cometReport({ mounted: false, error: 'unhandled rejection: ' + String(e.reason) });
-  });
-</script>
-
+</head>
+<body>
+<div id="root">
+  <div class="boot" aria-label="Loading comet">
+    <div class="boot-bar"><span class="mark" aria-hidden="true"></span>comet</div>
+    <div class="boot-body"><div></div><div></div></div>
+  </div>
+</div>
+<noscript><p class="noscript">comet runs its editor in your browser, so it needs JavaScript turned on.</p></noscript>
 <script type="module">
-  // The page reports its own outcome to whatever is watching, because a headless run cannot know when
-  // an async module has finished — `--dump-dom` fires on the load event while this is still going.
-  const report = window.__cometReport;
+  import { mount } from './app.js';
+  import { reconcile } from './reconcile.js';
 
-  try {
-    const comet = (await import('./comet.js')).default;
-    await import('./adapters/bmx.js');
-    await import('./adapters/sbmx.js');
-    await import('./adapters/burxt.js');
-
-    // **The service is configuration, not a constant.** An embed points at whichever control plane
-    // serves it, and a Pages embed with no service still works for every language that answers in the
-    // browser — which is the whole reason the registry allows both kinds of adapter.
-    const params = new URLSearchParams(location.search);
-
-    // **On localhost the control plane is found rather than typed.** `?service=` is how a real embed
-    // names it, and an embed always will — but making somebody paste
-    // `?service=http://localhost:3001` to see their own dev server is friction with no purpose. On a
-    // loopback host with no `?service=`, the page looks for it on the next port up, which is where
-    // `dev.bx` puts it.
-    //
-    // Deliberately localhost-only: guessing a neighbouring port on a real origin would be a page
-    // reaching for a service nobody told it about.
-    const local = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
-    const beside = local && location.port
-      ? `${location.protocol}//${location.hostname}:${Number(location.port) + 1}`
-      : '';
-    const service = params.get('service') || beside;
-
-    // **A showcase is a mode and a source, so those are parameters rather than constants.** This is not
-    // a test affordance: embedding one showcase on a page about one thing is exactly "open in this
-    // language, with this code in the editor", and the defaults below are the demo the front page shows.
-    const mode = params.get('mode') || 'bmx';
-    const given = params.get('source');
-
-    const app = await comet.mount({
-      root: document.querySelector('#root'),
-      base: './',
-      service,
-      mode,
-      source: given !== null ? given
-        : '# Receipt {{ reference }}\n\nThank you, {{ name }}. Your total is **{{ total }}**.\n',
-      bindings: '{\n  "reference": "A-1042",\n  "name": "Ada",\n  "total": "£49.00"\n}',
-    });
-
-    // **A fixed sleep is not a condition, and this one was a race.** `mount` seeds the editor and runs
-    // once, but the first render lands asynchronously — so 600ms was a guess that the DOM had caught up.
-    // It usually had. Under repeated runs it lost once in five: the report went out before
-    // `data-comet-rendered` existed, and the harness reported "the default document did not render"
-    // about a page that rendered it a moment later. **A check that usually passes is worse than one that
-    // fails**, because it teaches everyone to re-run instead of to look.
-    //
-    // Found by porting the harness to Burxt and therefore running it five times in a row. One harness
-    // run proves nothing about a race; the flake is in this page and both harnesses inherited it.
-    //
-    // So this waits for the condition. The deadline stays, but only as a floor for REPORTING: if the
-    // render never lands, the report still goes out and still says so, rather than hanging and letting
-    // an outer `timeout` decide what happened.
-    // **It waits for AN ANSWER, not for a rendered one.** The first version watched only for
-    // `[data-comet-rendered]`, which a preview sets — so a language whose answer is TEXT never satisfied
-    // it and the page sat out the whole loop before reporting. A service-backed run is text, and it also
-    // takes a second or two rather than milliseconds, so the two failures compounded: waiting for the
-    // wrong thing, for less time than the right thing needs.
-    //
-    // The condition is "the output pane has something in it, or a preview was promoted", and the budget
-    // is generous because a sandbox has to start.
-    const answered = () => {
-      if (document.querySelector('[data-comet-rendered]')) return true;
-      const out = document.querySelector('.comet-out');
-      return !!(out && (out.textContent || '').trim().length > 0);
-    };
-    let landed = false;
-    for (let i = 0; i < 600 && !landed; i += 1) {
-      landed = answered();
-      if (!landed) await new Promise((r) => setTimeout(r, 50));
-    }
-
-    document.body.dataset.cometReady = 'yes';
-    report({ mounted: true, rendered: landed, modes: comet.registered().map((m) => m.id),
-             html: document.querySelector('#root').innerHTML });
-  } catch (e) {
-    document.querySelector('#root').textContent = 'MOUNT FAILED: ' + e.message;
-    report({ mounted: false, error: String((e && e.stack) || e) });
-  }
+  await mount({
+    wasm: new URL('./playground.wasm', import.meta.url),
+    root: document.getElementById('root'),
+    component: 'playground',
+    reconcile,
+  });
 </script>
+</body>
+</html>

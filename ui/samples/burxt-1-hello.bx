@@ -1,0 +1,7 @@
+// A program runs from the top down. `let` gives a value a name,
+// and the type after the colon says what kind of value it is.
+
+let name: String = "world";
+print("Hello, " + name + "!");
+
+// Change the name and press Run.

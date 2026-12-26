@@ -1,0 +1,1018 @@
+// What comet does with a visitor's source, per language: judge it (`check_source`) and run it
+// (`run_source_now`, `run_and_wait`).
+//
+// **Plain functions on purpose.** The HTTP layer calls them, and so will the MCP endpoint a later
+// change adds: a visitor's agent asking `check` must get exactly the answer the page gets, and the
+// only way to guarantee that is for both to call the same function. Each returns the JSON the contract
+// names — a CheckResult or a Run — as a String, so a caller has nothing to re-serialise.
+//
+//   burxt   `burxt check <file> --json` on the host, behind an import allowlist, a 5 s `timeout` and a
+//           memory ceiling; runs in the Docker sandbox (`sandbox.bx`).
+//   bmx     BMX's own Burxt implementation, in this process. Nothing is spawned.
+//   star    `star_generate` in this process, then `burxt check` on the component it generates; a run
+//           builds the component to wasm in the sandbox with star's own `star-build`.
+use "std/files.bx";
+use "std/string.bx";
+use "std/json.bx";
+use "std/os.bx";
+use "std/time.bx";
+use "bmx/burxt/bmx.bx";
+use "star/star.bx";
+use "store.bx";
+
+const SOURCE_MAX_BYTES: Int = 65536;
+const CHECK_SECONDS: Int = 5;
+// Kilobytes, for `ulimit -v`. Measured: `burxt check` panics starting its compiler thread below 1 GiB
+// of address space, so 2 GiB is a ceiling with room rather than a guess.
+const CHECK_MEMORY_KB: Int = 2097152;
+
+// ---- diagnostics --------------------------------------------------------------------------------
+
+// One problem, 1-based, end exclusive — the contract's Diagnostic. `byte_start`/`byte_end` are kept
+// for mapping a generated file's diagnostic back to the document that generated it; they are never
+// serialised.
+class Diag {
+    severity: String,
+    message: String,
+    line: Int,
+    column: Int,
+    end_line: Int,
+    end_column: Int,
+    byte_start: Int,
+    byte_end: Int,
+}
+
+pure function diag(severity: String, message: String, line: Int, column: Int, end_line: Int,
+        end_column: Int) -> Diag {
+    return Diag { severity: severity, message: message, line: line, column: column,
+        end_line: end_line, end_column: end_column, byte_start: 0 - 1, byte_end: 0 - 1 };
+}
+
+pure function diag_json(d: Diag) -> String allocates {
+    return "\{\"severity\":" + q(d.severity) + ",\"message\":" + q(d.message)
+        + ",\"line\":" + to_string(d.line) + ",\"column\":" + to_string(d.column)
+        + ",\"endLine\":" + to_string(d.end_line) + ",\"endColumn\":" + to_string(d.end_column) + "\}";
+}
+
+pure function diags_json(ds: [Diag]) -> String allocates {
+    let mutable out: String = "[";
+    let mutable i: Int = 0;
+    while i < len(ds) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + diag_json(ds[i]);
+        i += 1;
+    }
+    return out + "]";
+}
+
+pure function has_error(ds: [Diag]) -> Bool {
+    let mutable i: Int = 0;
+    while i < len(ds) {
+        if ds[i].severity == "error" {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// A diagnostic spanning a byte range of `source`, in lines and CHARACTERS. `bmx_where` already does
+// that arithmetic, and a second copy of it is a second chance to put a caret one place wrong on the
+// first line with an accent in it.
+pure function diag_at(source: String, severity: String, message: String, start: Int, length: Int)
+        -> Diag {
+    let from: BmxWhere = bmx_where(source, start);
+    let mutable stop: Int = start + length;
+    if length < 1 {
+        stop = start + 1;
+    }
+    let to: BmxWhere = bmx_where(source, stop);
+    let mutable end_column: Int = to.column;
+    if to.line == from.line && end_column <= from.column {
+        end_column = from.column + 1;
+    }
+    return diag(severity, message, from.line, from.column, to.line, end_column);
+}
+
+// `CODE at N: message` (a byte offset — BMX's form) or `CODE at L:C: message` (star's form), placed
+// in `source`. Anything else lands on line 1 with the whole text, rather than nowhere.
+pure function coded_diag(source: String, said: String) -> Diag {
+    let at: Int = string_find(said, " at ");
+    if at < 0 {
+        return diag("error", said, 1, 1, 1, 2);
+    }
+    let code: String = substring(said, 0, at);
+    let rest: String = substring(said, at + 4, len(said) - at - 4);
+    let colon: Int = string_find(rest, ": ");
+    if colon < 0 {
+        return diag("error", said, 1, 1, 1, 2);
+    }
+    let place: String = substring(rest, 0, colon);
+    let message: String = code + ": " + substring(rest, colon + 2, len(rest) - colon - 2);
+    let inner: Int = string_find(place, ":");
+    if inner >= 0 {
+        let line: Int = string_to_int(substring(place, 0, inner), 1);
+        let column: Int = string_to_int(substring(place, inner + 1, len(place) - inner - 1), 1);
+        return diag("error", message, line, column, line, column + 1);
+    }
+    let offset: Int = string_to_int(place, 0);
+    return diag_at(source, "error", message, offset, 1);
+}
+
+pure function check_json(ok: Bool, ms: Int, ds: [Diag]) -> String allocates {
+    return "\{\"ok\":" + json_bool(ok) + ",\"ms\":" + to_string(ms) + ",\"diagnostics\":"
+        + diags_json(ds) + "\}";
+}
+
+function micros() -> Int touches clock {
+    match time_wall_micros() {
+        Some(us) => { return us; }
+        None => { return 0; }
+    }
+}
+
+// Milliseconds since `started`, never negative: this is a REPORTED number on a wall clock that can step
+// (`sandbox.bx` measured one going backwards), and nothing decides anything by it.
+function ms_since(started: Int) -> Int touches clock {
+    let span: Int = divide_floor(micros() - started, 1000);
+    if span < 0 {
+        return 0;
+    }
+    return span;
+}
+
+// ---- the import allowlist -----------------------------------------------------------------------
+//
+// **The compiler resolves `use "<path>"` and reads the file, and its error message quotes what it
+// read.** Measured: `use "/etc/passwd";` makes `burxt check --json` answer a syntax error located in
+// `/etc/passwd`, with the offending line's position. A playground that hands the compiler a stranger's
+// imports is a file-reading service, so every import is judged here first and the compiler never sees
+// a source that fails.
+//
+// **The recogniser is wider than the compiler's, on purpose.** The compiler takes an import as a
+// header line that, trimmed, starts `use ` and is quoted. This takes ANY line that starts `use`
+// followed by a space, a tab, a quote or a non-ASCII byte — after skipping leading whitespace AND
+// leading non-ASCII bytes, because Rust's `trim` strips Unicode spaces (U+00A0, U+2003…) and a filter
+// that trimmed only ASCII would wave `\u{a0}use "/etc/passwd"` straight through. A line this refuses
+// that the compiler would not have read costs a visitor nothing; the reverse reads a file.
+//
+// The path is what lies between the FIRST and the LAST quote on the line — the compiler's own reading
+// — so `use "std/a.bx" "x"` is judged as the path `std/a.bx" "x`, and refused.
+
+pure function is_import_space(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 11 || b == 12 || b == 13 || b >= 128;
+}
+
+// `std/<name>.bx` with `<name>` in [a-z0-9_]. Nothing else: no `..`, no subdirectories, no absolute path.
+pure function import_allowed(path: String) -> Bool {
+    if !string_starts_with(path, "std/") || !string_ends_with(path, ".bx") {
+        return false;
+    }
+    let name: String = substring(path, 4, len(path) - 7);
+    if len(name) == 0 {
+        return false;
+    }
+    let mutable i: Int = 0;
+    while i < len(name) {
+        let b: Int = byte_at(name, i);
+        let digit: Bool = b >= 48 && b <= 57;
+        let lower: Bool = b >= 97 && b <= 122;
+        if !digit && !lower && b != 95 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Every import line that is not an allowed one, as a diagnostic on that line.
+pure function import_refusals(source: String) -> [Diag] allocates {
+    let mutable out: [Diag] = [];
+    let mutable start: Int = 0;
+    let n: Int = len(source);
+    while start <= n {
+        let mutable stop: Int = string_find_from(source, "\n", start);
+        if stop < 0 {
+            stop = n;
+        }
+        let mutable i: Int = start;
+        while i < stop && is_import_space(byte_at(source, i)) {
+            i += 1;
+        }
+        let looks: Bool = i + 3 <= stop && substring(source, i, 3) == "use";
+        let mutable import_line: Bool = false;
+        if looks {
+            if i + 3 == stop {
+                import_line = true;
+            } else {
+                let after: Int = byte_at(source, i + 3);
+                import_line = is_import_space(after) || after == 34;
+            }
+        }
+        if import_line {
+            let line: String = substring(source, i, stop - i);
+            let first: Int = string_find(line, "\"");
+            let last: Int = string_rfind(line, "\"");
+            let mutable path: String = "";
+            if first >= 0 && last > first {
+                path = substring(line, first + 1, last - first - 1);
+            }
+            if !import_allowed(path) {
+                let mutable shown: String = path;
+                if len(shown) == 0 {
+                    shown = string_trim(line);
+                }
+                let added: Int = push(out, diag_at(source, "error",
+                    "only the standard library can be imported here — `use \"std/<name>.bx\";`."
+                    + " `" + shown + "` is not one, so it was not read", i, stop - i));
+            }
+        }
+        start = stop + 1;
+    }
+    return out;
+}
+
+// ---- burxt --------------------------------------------------------------------------------------
+
+// A Json number or text as an Int; anything else is the fallback.
+pure function json_int_or(value: Json, fallback: Int) -> Int {
+    return int_of(value, fallback);
+}
+
+// The compiler's verdict on `source`, which must already have passed `import_refusals`.
+//
+// **A file, not stdin**: `burxt check -` is broken for any program with a `use` line in 1.7.0. The
+// file is written into a private 0700 directory, and the compiler runs with that directory as its
+// working directory so every diagnostic names `main.bx` — a diagnostic naming any other file came
+// from somewhere this source reached, and is placed on line 1 with the file named, never dropped.
+function burxt_diags(source: String) -> [Diag] touches commands, files, input, clock {
+    let mutable out: [Diag] = [];
+    match file_temp_directory("comet-check") {
+        None => {
+            let added: Int = push(out, diag("error",
+                "the server could not make a private directory to check this in — try again", 1, 1, 1, 2));
+            return out;
+        }
+        Some(dir) => {
+            let wrote: Int = file_write(dir + "/main.bx", source);
+            let ran: Capture = os_capture_status("cd " + quoted(dir) + " && ulimit -v "
+                + to_string(CHECK_MEMORY_KB) + " && exec timeout " + to_string(CHECK_SECONDS)
+                + " burxt check main.bx --json");
+            let gone: Bool = file_delete(dir + "/main.bx");
+            let gone_dir: Bool = file_remove_directory(dir);
+            if ran.code == 124 {
+                let added: Int = push(out, diag("error", "the compiler took longer than "
+                    + to_string(CHECK_SECONDS) + " s on this program and was stopped", 1, 1, 1, 2));
+                return out;
+            }
+            let lines: [String] = string_lines(ran.output + "\n" + ran.errors);
+            let mutable i: Int = 0;
+            while i < len(lines) {
+                let line: String = string_trim(lines[i]);
+                if string_starts_with(line, "\{") {
+                    match json_parse(line) {
+                        Ok(value) => {
+                            let file: String = text_of(field_of(value, "file"));
+                            let mutable severity: String = text_of(field_of(value, "severity"));
+                            if severity != "warning" {
+                                severity = "error";
+                            }
+                            let message: String = text_of(field_of(value, "message"));
+                            if file == "main.bx" || len(file) == 0 {
+                                let added: Int = push(out, Diag {
+                                    severity: severity, message: message,
+                                    line: json_int_or(field_of(value, "line"), 1),
+                                    column: json_int_or(field_of(value, "column"), 1),
+                                    end_line: json_int_or(field_of(value, "endLine"), 1),
+                                    end_column: json_int_or(field_of(value, "endColumn"), 2),
+                                    byte_start: json_int_or(field_of(value, "byteStart"), 0 - 1),
+                                    byte_end: json_int_or(field_of(value, "byteEnd"), 0 - 1),
+                                });
+                            } else {
+                                let added: Int = push(out, diag(severity, "in " + file + ": " + message,
+                                    1, 1, 1, 2));
+                            }
+                        }
+                        Error(bad) => { }
+                    }
+                }
+                i += 1;
+            }
+            if ran.code != 0 && len(out) == 0 {
+                let mutable said: String = string_trim(ran.errors + "\n" + ran.output);
+                if len(said) == 0 {
+                    said = "the compiler stopped (exit " + to_string(ran.code) + ") without saying why";
+                }
+                let added: Int = push(out, diag("error", said, 1, 1, 1, 2));
+            }
+            return out;
+        }
+    }
+}
+
+function check_burxt(source: String) -> [Diag] touches commands, files, input, clock {
+    let refused: [Diag] = import_refusals(source);
+    if len(refused) > 0 {
+        return refused;
+    }
+    return burxt_diags(source);
+}
+
+// ---- bmx ----------------------------------------------------------------------------------------
+
+class Bindings { ok: Bool, values: [Binding], why: String }
+
+// The values pane: a JSON object whose values are strings, numbers, booleans or null. An object or a
+// list is refused by name, because a slot holds one value and a binding that went missing quietly is a
+// blank on a page.
+function parse_bindings(text: String) -> Bindings {
+    let mutable values: [Binding] = [];
+    if len(string_trim(text)) == 0 {
+        return Bindings { ok: true, values: values, why: "" };
+    }
+    match json_parse(text) {
+        Error(bad) => {
+            return Bindings { ok: false, values: values, why: "the values are not JSON: " + bad };
+        }
+        Ok(parsed) => {
+            match parsed {
+                Object(fields) => {
+                    let mutable i: Int = 0;
+                    while i < len(fields) {
+                        let name: String = fields[i].name;
+                        match fields[i].value {
+                            Text(s) => { let a: Int = push(values, bmx_bind(name, s)); }
+                            Number(n) => { let a: Int = push(values, bmx_bind(name, n)); }
+                            Truth(b) => {
+                                if b {
+                                    let a: Int = push(values, bmx_bind(name, "true"));
+                                } else {
+                                    let a: Int = push(values, bmx_bind(name, "false"));
+                                }
+                            }
+                            Null => { let a: Int = push(values, bmx_bind(name, "")); }
+                            List(items) => {
+                                return Bindings { ok: false, values: values,
+                                    why: "the value for `" + name + "` is a list, and a slot holds one value" };
+                            }
+                            Object(inner) => {
+                                return Bindings { ok: false, values: values,
+                                    why: "the value for `" + name + "` is an object, and a slot holds one"
+                                        + " value — bind `" + name + ".field` by its full name instead" };
+                            }
+                        }
+                        i += 1;
+                    }
+                    return Bindings { ok: true, values: values, why: "" };
+                }
+                Null => { return Bindings { ok: true, values: values, why: "" }; }
+                Truth(b) => { return Bindings { ok: false, values: values, why: "the values must be a JSON object" }; }
+                Number(n) => { return Bindings { ok: false, values: values, why: "the values must be a JSON object" }; }
+                Text(s) => { return Bindings { ok: false, values: values, why: "the values must be a JSON object" }; }
+                List(items) => { return Bindings { ok: false, values: values, why: "the values must be a JSON object" }; }
+            }
+        }
+    }
+}
+
+pure function bound(values: [Binding], name: String) -> Bool {
+    let mutable i: Int = 0;
+    while i < len(values) {
+        if values[i].name == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Every slot in a run of inline content, in document order.
+function slots_inline(nodes: [Bmx], mutable into: [BmxSlot]) -> Int {
+    let mutable i: Int = 0;
+    while i < len(nodes) {
+        match nodes[i] {
+            Text(t) => { }
+            Emphasis(w) => { let a: Int = slots_inline(w.children, into); }
+            Strong(w) => { let a: Int = slots_inline(w.children, into); }
+            CodeSpan(c) => { }
+            Link(l) => { let a: Int = slots_inline(l.children, into); }
+            Slot(s) => { let a: Int = push(into, s); }
+            InlineBlock(b) => { }
+        }
+        i += 1;
+    }
+    return len(into);
+}
+
+function slots_blocks(blocks: [Block], mutable into: [BmxSlot]) -> Int {
+    let mutable i: Int = 0;
+    while i < len(blocks) {
+        match blocks[i] {
+            Heading(h) => { let a: Int = slots_inline(h.children, into); }
+            Paragraph(w) => { let a: Int = slots_inline(w.children, into); }
+            Quote(w) => { let a: Int = slots_inline(w.children, into); }
+            List(l) => {
+                let mutable k: Int = 0;
+                while k < len(l.items) {
+                    let a: Int = slots_inline(l.items[k].children, into);
+                    k += 1;
+                }
+            }
+            Code(c) => { }
+            Fenced(f) => { let a: Int = slots_blocks(f.children, into); }
+        }
+        i += 1;
+    }
+    return len(into);
+}
+
+// BMX's verdict. A structural error is the whole answer — BMX has no recovery, so there is no second
+// one. A document that parses is then rendered with a stand-in for every slot so the renderer's own
+// refusals (a `javascript:` link, a block this renderer declares none of) are reported too; with
+// values supplied, every slot that has none is BMX-R002 at its own position.
+function check_bmx(source: String, bindings_text: String, has_bindings: Bool) -> [Diag] {
+    let mutable out: [Diag] = [];
+    match bmx_check(source) {
+        Some(d) => {
+            let added: Int = push(out, diag("error", d.code + ": " + d.message, d.line, d.column,
+                d.line, d.column + 1));
+            return out;
+        }
+        None => { }
+    }
+    let values: Bindings = parse_bindings(bindings_text);
+    if !values.ok {
+        let added: Int = push(out, diag("error", values.why, 1, 1, 1, 2));
+        return out;
+    }
+    let mutable slots: [BmxSlot] = [];
+    match bmx_parse(source) {
+        Error(e) => {
+            let added: Int = push(out, coded_diag(source, e));
+            return out;
+        }
+        Ok(blocks) => { let found: Int = slots_blocks(blocks, slots); }
+    }
+    let mutable stand_in: [Binding] = [];
+    let mutable c: Int = 0;
+    while c < len(values.values) {
+        let a: Int = push(stand_in, values.values[c]);
+        c += 1;
+    }
+    let mutable i: Int = 0;
+    while i < len(slots) {
+        if !bound(values.values, slots[i].expression) {
+            if has_bindings {
+                let added: Int = push(out, diag_at(source, "error",
+                    "BMX-R002: no binding for slot `" + slots[i].expression + "` — add \""
+                    + slots[i].expression + "\": … to the values", slots[i].offset,
+                    len(slots[i].expression)));
+            }
+            let a: Int = push(stand_in, bmx_bind(slots[i].expression, ""));
+        }
+        i += 1;
+    }
+    match bmx_to_html(source, stand_in) {
+        Ok(page) => { }
+        Error(e) => { let added: Int = push(out, coded_diag(source, e)); }
+    }
+    return out;
+}
+
+// ---- star ---------------------------------------------------------------------------------------
+
+const STAR_NAME: String = "showcase";
+
+class Generated { ok: Bool, code: String, diags: [Diag] }
+
+// The document, as the Burxt component it generates — or star's refusal, placed.
+function star_generated(source: String) -> Generated {
+    let mutable none: [Diag] = [];
+    match star_generate(source, STAR_NAME, []) {
+        Error(why) => {
+            let added: Int = push(none, coded_diag(source, why));
+            return Generated { ok: false, code: "", diags: none };
+        }
+        Ok(built) => {
+            return Generated { ok: true, code: star_source_of(built, STAR_NAME), diags: none };
+        }
+    }
+}
+
+// A diagnostic about the GENERATED component, moved onto the document where star allows it: the
+// component carries the author's expressions verbatim, so the text the compiler pointed at is looked
+// for in the document and, when found, that is where the caret goes. Otherwise line 1, with the
+// generated line named, because a diagnostic dropped for being hard to place is the worst answer.
+pure function star_mapped(source: String, generated: String, d: Diag) -> Diag {
+    if d.byte_start >= 0 && d.byte_end > d.byte_start && d.byte_end <= len(generated) {
+        let token: String = substring(generated, d.byte_start, d.byte_end - d.byte_start);
+        let at: Int = string_find(source, token);
+        if at >= 0 && len(string_trim(token)) > 0 {
+            return diag_at(source, d.severity, d.message, at, len(token));
+        }
+    }
+    return diag(d.severity, d.message + " (in the generated component, line " + to_string(d.line) + ")",
+        1, 1, 1, 2);
+}
+
+class StarChecked { diags: [Diag], code: String }
+
+function check_star_full(source: String) -> StarChecked touches commands, files, input, clock {
+    let mutable out: [Diag] = [];
+    let generated: Generated = star_generated(source);
+    if !generated.ok {
+        return StarChecked { diags: generated.diags, code: "" };
+    }
+    // The `===bx` section's imports are hoisted into the generated file, so the allowlist is applied to
+    // what the compiler will actually read, and each refusal is placed on the document's own `use` line.
+    let refused: [Diag] = import_refusals(generated.code);
+    if len(refused) > 0 {
+        let mine: [Diag] = import_refusals(source);
+        if len(mine) > 0 {
+            return StarChecked { diags: mine, code: generated.code };
+        }
+        let mutable i: Int = 0;
+        while i < len(refused) {
+            let added: Int = push(out, diag(refused[i].severity, refused[i].message, 1, 1, 1, 2));
+            i += 1;
+        }
+        return StarChecked { diags: out, code: generated.code };
+    }
+    let judged: [Diag] = burxt_diags(generated.code);
+    let mutable j: Int = 0;
+    while j < len(judged) {
+        let added: Int = push(out, star_mapped(source, generated.code, judged[j]));
+        j += 1;
+    }
+    return StarChecked { diags: out, code: generated.code };
+}
+
+// ---- the one check ------------------------------------------------------------------------------
+
+pure function language_ok(lang: String) -> Bool {
+    return lang == "burxt" || lang == "bmx" || lang == "star";
+}
+
+// The CheckResult for `source`, as JSON, without recording anything.
+function check_only(lang: String, source: String, bindings: String, has_bindings: Bool) -> String
+        touches commands, files, input, clock {
+    let started: Int = micros();
+    let mutable ds: [Diag] = [];
+    if len(source) > SOURCE_MAX_BYTES {
+        let added: Int = push(ds, diag("error", "this source is over 64 KiB, which is as large as the"
+            + " playground checks", 1, 1, 1, 2));
+        return check_json(false, 0, ds);
+    }
+    if lang == "burxt" {
+        ds = check_burxt(source);
+    }
+    if lang == "bmx" {
+        ds = check_bmx(source, bindings, has_bindings);
+    }
+    if lang == "star" {
+        let checked: StarChecked = check_star_full(source);
+        ds = checked.diags;
+    }
+    return check_json(!has_error(ds), ms_since(started), ds);
+}
+
+// **What the page and an agent both call.** Judges `source` in `lang` and, when `workspace` names one
+// that exists, records the check as an Event `by` "page" or "agent". Answers the CheckResult JSON.
+function check_source(store: Store, lang: String, source: String, bindings: String, has_bindings: Bool,
+        workspace: String, by: String) -> String touches commands, files, input, clock, network {
+    let result: String = check_only(lang, source, bindings, has_bindings);
+    if len(workspace) > 0 {
+        let n: Int = record_event(store, workspace, "check", lang, source, result, by);
+    }
+    return result;
+}
+
+// ---- runs ---------------------------------------------------------------------------------------
+
+class RunResult {
+    done: Bool,
+    lang: String,
+    ms: Int,            // -1 renders as null
+    stdout: String,
+    stderr: String,
+    exit: Int,          // -1000 renders as null: nothing ran, so there is no exit code to report
+    timed_out: Bool,
+    html: String,       // bmx only
+    preview: String,    // star only; "" renders as null
+    generated: String,  // star only: the Burxt the document became
+    diagnostics: [Diag],
+    limit_ms: Int,      // the sandbox deadline for this language; 0 for BMX, which has none
+}
+
+const NO_EXIT: Int = 0 - 1000;
+
+// The deadline a run in `lang` gets, from its environment's declaration — the number `timeout` enforces,
+// so a "timed out" message can name it. BMX renders in this process and has none.
+function limit_for(lang: String) -> Int touches files, commands {
+    if lang == "burxt" || lang == "star" {
+        let d: Declaration = read_declaration("environments/" + lang + ".json");
+        if d.ok {
+            return d.timeout_ms;
+        }
+    }
+    return 0;
+}
+
+// ---- cancelling ----
+//
+// A cancel leaves a `cancelled` file in the run's directory and kills the container if one has started
+// (its name is in `container`, written by `run_staged` before `docker run`). The run process looks for
+// the file before it starts a sandbox and after one ends, so a cancel that lands while the source is
+// still being checked stops the run before any container exists.
+//
+// Answers 0 for no such run, 2 for a run already finished, 1 for cancelled.
+function run_cancel(store: Store, id: String) -> Int touches files, commands, input {
+    if !is_id(id, RUN_ID_LENGTH) {
+        return 0;
+    }
+    let dir: String = run_dir(store, id);
+    if !file_is_file(dir + "/lang") {
+        return 0;
+    }
+    if file_is_file(dir + "/result.json") {
+        return 2;
+    }
+    let marked: Int = file_write(dir + "/cancelled", "1");
+    match file_read_maybe(dir + "/container") {
+        Some(name) => {
+            let killed: Capture = os_capture_status("docker kill " + quoted(string_trim(name))
+                + " >/dev/null 2>&1");
+        }
+        None => { }
+    }
+    return 1;
+}
+
+function cancelled(store: Store, id: String) -> Bool touches files {
+    match file_size(run_dir(store, id) + "/cancelled") {
+        Some(n) => { return true; }
+        None => { return false; }
+    }
+}
+
+const CANCELLED_TEXT: String = "cancelled — the run was stopped before it finished";
+
+function run_result(lang: String) -> RunResult touches files, commands {
+    let mutable none: [Diag] = [];
+    return RunResult { done: true, lang: lang, ms: 0 - 1, stdout: "", stderr: "", exit: NO_EXIT,
+        timed_out: false, html: "", preview: "", generated: "", diagnostics: none,
+        limit_ms: limit_for(lang) };
+}
+
+pure function run_json(r: RunResult) -> String allocates {
+    let mutable out: String = "\{\"done\":" + json_bool(r.done) + ",\"lang\":" + q(r.lang) + ",\"ms\":";
+    if r.ms < 0 {
+        out = out + "null";
+    } else {
+        out = out + to_string(r.ms);
+    }
+    out = out + ",\"stdout\":" + q(r.stdout) + ",\"stderr\":" + q(r.stderr) + ",\"exit\":";
+    if r.exit == NO_EXIT {
+        out = out + "null";
+    } else {
+        out = out + to_string(r.exit);
+    }
+    out = out + ",\"timed_out\":" + json_bool(r.timed_out) + ",\"limit_ms\":" + to_string(r.limit_ms);
+    if r.lang == "bmx" {
+        out = out + ",\"html\":" + q(r.html);
+    }
+    if r.lang == "star" {
+        out = out + ",\"preview\":";
+        if len(r.preview) == 0 {
+            out = out + "null";
+        } else {
+            out = out + q(r.preview);
+        }
+        out = out + ",\"generated\":" + q(r.generated);
+    }
+    return out + ",\"diagnostics\":" + diags_json(r.diagnostics) + "\}";
+}
+
+// What a run says before it has finished.
+function pending_json(lang: String) -> String touches files, commands {
+    let mutable r: RunResult = run_result(lang);
+    r.done = false;
+    return run_json(r);
+}
+
+// ---- bmx: rendered here, done at once ----
+
+// A bare asset name in an `href` or `src` becomes the workspace's asset URL, so `[logo](logo.png)`
+// links the image the visitor uploaded rather than a path that resolves against nothing.
+function with_asset_urls(store: Store, workspace: String, html: String) -> String
+        touches commands, files, input {
+    if !workspace_exists(store, workspace) {
+        return html;
+    }
+    let names: [String] = asset_names(store, workspace);
+    let mutable out: String = html;
+    let mutable i: Int = 0;
+    while i < len(names) {
+        let url: String = "/w/" + workspace + "/assets/" + names[i];
+        out = string_replace(out, "href=\"" + names[i] + "\"", "href=\"" + url + "\"");
+        out = string_replace(out, "src=\"" + names[i] + "\"", "src=\"" + url + "\"");
+        i += 1;
+    }
+    return out;
+}
+
+function run_bmx(store: Store, source: String, bindings: String, workspace: String) -> RunResult
+        touches commands, files, input, clock {
+    let started: Int = micros();
+    let mutable r: RunResult = run_result("bmx");
+    let values: Bindings = parse_bindings(bindings);
+    if !values.ok {
+        r.stderr = values.why;
+        let added: Int = push(r.diagnostics, diag("error", values.why, 1, 1, 1, 2));
+        r.ms = ms_since(started);
+        return r;
+    }
+    match bmx_to_html(source, values.values) {
+        Ok(page) => {
+            r.html = with_asset_urls(store, workspace, page);
+            r.exit = 0;
+        }
+        Error(e) => {
+            r.stderr = e;
+            r.exit = 1;
+            let added: Int = push(r.diagnostics, coded_diag(source, e));
+        }
+    }
+    r.ms = ms_since(started);
+    return r;
+}
+
+// ---- the sandbox languages ----
+
+// The environment declarations live in `environments/`, read relative to the working directory the
+// server was started in (the repository root — `app.bx` starts it there).
+const ENVIRONMENTS: String = "environments";
+
+function provisioned(store: Store, env: String) -> String touches files {
+    match file_read_maybe(store.root + "/" + env + ".json") {
+        None => { return ""; }
+        Some(text) => {
+            match json_parse(text) {
+                Ok(value) => { return text_of(field_of(value, "reference")); }
+                Error(bad) => { return ""; }
+            }
+        }
+    }
+}
+
+// An absolute path, because Docker mounts nothing relative.
+function absolute(path: String) -> String touches files {
+    if string_starts_with(path, "/") {
+        return path;
+    }
+    match os_cwd() {
+        Some(here) => { return here + "/" + path; }
+        None => { return path; }
+    }
+}
+
+function run_burxt(store: Store, source: String, workspace: String, run_id: String) -> RunResult
+        touches commands, files, input, clock {
+    let started: Int = micros();
+    let mutable r: RunResult = run_result("burxt");
+    let ds: [Diag] = check_burxt(source);
+    r.diagnostics = ds;
+    if has_error(ds) {
+        r.stderr = "the program did not compile, so it was not run — the problems are marked in the editor";
+        r.ms = ms_since(started);
+        return r;
+    }
+    let reference: String = provisioned(store, "burxt");
+    if len(reference) == 0 {
+        r.stderr = "Burxt programs cannot run on this server right now: its sandbox is not provisioned."
+            + " Checking still works.";
+        r.ms = ms_since(started);
+        return r;
+    }
+    if cancelled(store, run_id) {
+        r.stderr = CANCELLED_TEXT;
+        r.ms = ms_since(started);
+        return r;
+    }
+    let d: Declaration = read_declaration(ENVIRONMENTS + "/burxt.json");
+    let mutable assets: String = "";
+    if workspace_exists(store, workspace) {
+        assets = absolute(workspace_dir(store, workspace) + "/assets");
+    }
+    let staged: Staged = run_staged(d, reference, source, assets, "", "",
+        run_dir(store, run_id) + "/container");
+    r.stdout = staged.outcome.stdout;
+    r.stderr = staged.outcome.stderr;
+    if len(staged.outcome.why) > 0 && !staged.outcome.timed_out && staged.outcome.exit == 0 - 1 {
+        r.stderr = staged.outcome.why;
+    }
+    if staged.outcome.exit != 0 - 1 || staged.outcome.timed_out {
+        r.exit = staged.outcome.exit;
+    }
+    r.timed_out = staged.outcome.timed_out;
+    if r.timed_out {
+        r.stderr = r.stderr + "\n" + staged.outcome.why;
+        r.exit = NO_EXIT;
+    }
+    r.ms = staged.outcome.ms;
+    if cancelled(store, run_id) {
+        r.stderr = r.stderr + CANCELLED_TEXT;
+    }
+    return r;
+}
+
+// The page a star preview is served as. The driver (`app.js`) and its reconciler are star's own,
+// served from the fetched package; the module and stylesheet are this run's.
+pure function preview_page(has_css: Bool) -> String allocates {
+    let mutable css: String = "";
+    if has_css {
+        css = "<link rel=\"stylesheet\" href=\"./showcase.css\">\n";
+    }
+    return "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        + "<title>preview</title>\n" + css
+        + "<style>body \{ margin: 0; font-family: system-ui, sans-serif; \}</style>\n"
+        + "<div id=\"root\"></div>\n"
+        + "<script type=\"module\">\n"
+        + "import \{ mount \} from './app.js';\n"
+        + "import \{ reconcile \} from './reconcile.js';\n"
+        + "await mount(\{ wasm: new URL('./showcase.wasm', import.meta.url),\n"
+        + "  root: document.getElementById('root'), component: 'showcase', initial: '\{\}', reconcile \});\n"
+        + "</script>\n</html>\n";
+}
+
+function run_star(store: Store, source: String, workspace: String, run_id: String) -> RunResult
+        touches commands, files, input, clock {
+    let started: Int = micros();
+    let mutable r: RunResult = run_result("star");
+    let checked: StarChecked = check_star_full(source);
+    r.diagnostics = checked.diags;
+    r.generated = checked.code;
+    if has_error(checked.diags) {
+        r.stderr = "the component did not check, so it was not built — the problems are marked in the editor";
+        r.ms = ms_since(started);
+        return r;
+    }
+    // **A component that does not carry its own state builds to a module that exports nothing** —
+    // star-build refuses it, and says why. The generated Burxt is still the answer worth showing.
+    if !string_contains(checked.code, "function to_text(")
+        || !string_contains(checked.code, "function from_text(") {
+        r.stdout = checked.code;
+        r.stderr = "No interactive preview: this component does not carry its own state. Add"
+            + " `to_text` and `from_text` to its `===bx` section (nothing in Burxt holds state between"
+            + " two calls, so the page has to). The Burxt it generates is shown instead.";
+        r.exit = 0;
+        r.ms = ms_since(started);
+        return r;
+    }
+    let reference: String = provisioned(store, "star");
+    if len(reference) == 0 {
+        r.stdout = checked.code;
+        r.stderr = "No interactive preview: the star sandbox is not provisioned on this server. The"
+            + " component checks, and the Burxt it generates is shown instead.";
+        r.exit = 0;
+        r.ms = ms_since(started);
+        return r;
+    }
+    if cancelled(store, run_id) {
+        r.stdout = checked.code;
+        r.stderr = CANCELLED_TEXT;
+        r.ms = ms_since(started);
+        return r;
+    }
+    let d: Declaration = read_declaration(ENVIRONMENTS + "/star.json");
+    let out: String = run_dir(store, run_id);
+    let staged: Staged = run_staged(d, reference, source, "", "out", absolute(out), out + "/container");
+    r.ms = staged.outcome.ms;
+    r.timed_out = staged.outcome.timed_out;
+    r.exit = staged.outcome.exit;
+    r.stderr = staged.outcome.stderr;
+    if staged.outcome.exit != 0 || !file_is_file(out + "/showcase.wasm") {
+        r.stdout = checked.code;
+        if len(string_trim(r.stderr)) == 0 {
+            r.stderr = staged.outcome.why;
+        }
+        r.stderr = "The component checks but did not build to wasm:\n" + r.stderr;
+        if cancelled(store, run_id) {
+            r.stderr = CANCELLED_TEXT;
+        }
+        return r;
+    }
+    let has_css: Bool = file_is_file(out + "/showcase.css");
+    let wrote: Int = file_write(out + "/index.html", preview_page(has_css));
+    r.preview = "/p/" + run_id + "/";
+    r.stdout = "";
+    return r;
+}
+
+// **One run, start to finish, in the calling process.** The HTTP layer calls this in a forked child so
+// the request is answered at once; `run_and_wait` calls it directly. Writes `result.json` atomically
+// into the run's directory — a reader sees no result or a complete one — and records the run as an
+// Event when a workspace is named.
+function perform_run(store: Store, run_id: String, lang: String, source: String, bindings: String,
+        workspace: String, by: String) -> String touches commands, files, input, clock, network {
+    let mutable r: RunResult = run_result(lang);
+    if lang == "bmx" {
+        r = run_bmx(store, source, bindings, workspace);
+    }
+    if lang == "burxt" {
+        r = run_burxt(store, source, workspace, run_id);
+    }
+    if lang == "star" {
+        r = run_star(store, source, workspace, run_id);
+    }
+    let body: String = run_json(r);
+    let saved: Bool = write_atomically(run_dir(store, run_id) + "/result.json", body);
+    if len(workspace) > 0 {
+        let n: Int = record_event(store, workspace, "run", lang, source, body, by);
+    }
+    return body;
+}
+
+// A new run's directory, with what it was asked to do. Answers the id, or "" on failure.
+function run_open(store: Store, lang: String) -> String touches files, commands, input {
+    let mutable tries: Int = 0;
+    while tries < 8 {
+        let id: String = random_id(RUN_ID_LENGTH);
+        let dir: String = run_dir(store, id);
+        if len(id) == RUN_ID_LENGTH && !file_is_directory(dir) {
+            if !file_make_directory(dir) {
+                return "";
+            }
+            let wrote: Int = file_write(dir + "/lang", lang);
+            if wrote < 0 {
+                return "";
+            }
+            return id;
+        }
+        tries += 1;
+    }
+    return "";
+}
+
+// The Run for `id` as it stands: the finished result, or a pending one. "" when there is no such run.
+function run_status(store: Store, id: String) -> String touches files, commands {
+    if !is_id(id, RUN_ID_LENGTH) {
+        return "";
+    }
+    let dir: String = run_dir(store, id);
+    match file_read_maybe(dir + "/result.json") {
+        Some(text) => { return text; }
+        None => { }
+    }
+    match file_read_maybe(dir + "/lang") {
+        Some(lang) => { return pending_json(string_trim(lang)); }
+        None => { return ""; }
+    }
+}
+
+pure function needs_sandbox(lang: String) -> Bool {
+    return lang == "burxt" || lang == "star";
+}
+
+// **What an agent calls.** Runs `source` and waits for the Run, up to `limit_ms` for a free sandbox
+// slot when every one is in use (BMX needs none). The sandbox's own deadline — the environment's
+// `timeout_ms`, enforced from outside by `timeout` — bounds the run itself. Records the run as an
+// Event `by` the caller. Answers the Run JSON; a run that could not start says why in `stderr`.
+function run_and_wait(store: Store, lang: String, source: String, bindings: String, workspace: String,
+        limit_ms: Int, slots: Int, by: String) -> String touches commands, files, input, clock, network {
+    let mutable r: RunResult = run_result(lang);
+    if !language_ok(lang) {
+        r.stderr = "unknown language `" + lang + "` — use burxt, bmx or star";
+        return run_json(r);
+    }
+    if len(source) > SOURCE_MAX_BYTES {
+        r.stderr = "this source is over 64 KiB, which is as large as the playground runs";
+        return run_json(r);
+    }
+    let mutable slot: Int = 0 - 1;
+    if needs_sandbox(lang) {
+        let mutable waited: Int = 0;
+        slot = slot_acquire(store, slots);
+        while slot < 0 && waited < limit_ms {
+            let slept: Bool = os_sleep(250);
+            waited += 250;
+            slot = slot_acquire(store, slots);
+        }
+        if slot < 0 {
+            r.stderr = "busy — every sandbox is in use, try again";
+            return run_json(r);
+        }
+    }
+    let id: String = run_open(store, lang);
+    if len(id) == 0 {
+        let released: Bool = unlock(slot);
+        r.stderr = "the server could not record this run — try again";
+        return run_json(r);
+    }
+    let body: String = perform_run(store, id, lang, source, bindings, workspace, by);
+    let released: Bool = unlock(slot);
+    return body;
+}

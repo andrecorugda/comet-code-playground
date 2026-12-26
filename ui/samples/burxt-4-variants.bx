@@ -1,0 +1,18 @@
+// A match must handle every case. Add a status and forget to handle it,
+// and the program does not compile — the compiler names what you missed.
+
+enum Status { Paid, Pending, Refunded }
+
+pure function label(s: Status) -> String {
+    match s {
+        Paid     => { return "paid — thank you"; }
+        Pending  => { return "waiting for the bank"; }
+        Refunded => { return "money returned"; }
+    }
+}
+
+print(label(Status.Paid));
+print(label(Status.Pending));
+print(label(Status.Refunded));
+
+// Try it: add `Disputed` to the enum on line 4 and watch the match.

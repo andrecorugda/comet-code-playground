@@ -1,0 +1,42 @@
+===bx
+// Typing sends a message carrying what is in the box. `update` turns
+// it into the next model, and the view follows.
+
+use "std/string.bx";
+
+class Model { name: String }
+
+enum Msg { Typed(String) }
+
+pure function update(msg: Msg, m: Model) -> Model {
+    match msg {
+        Typed(text) => { return Model { name: text }; }
+    }
+}
+
+pure function greeting(m: Model) -> String allocates {
+    if len(string_trim(m.name)) == 0 { return "What is your name?"; }
+    return "Hello, " + string_trim(m.name) + "!";
+}
+
+pure function to_text(m: Model) -> String { return m.name; }
+function from_text(text: String) -> Model { return Model { name: text }; }
+===
+
+===style.local
+.card { font: 16px/1.5 system-ui, sans-serif; padding: 2rem; max-width: 24rem; margin: 0 auto; }
+.card h1 { font-size: 1.8rem; letter-spacing: -.02em; margin: 0 0 1rem; }
+.card input { font: inherit; width: 100%; padding: .6rem .8rem; border: 1px solid #d2d2d7;
+              border-radius: 10px; outline: none; }
+.card input:focus { border-color: #0071e3; box-shadow: 0 0 0 3px rgba(0, 113, 227, .15); }
+.card p { color: #6e6e73; font-size: .9rem; }
+===
+
+:props: model: Model
+:!props:
+
+:div: class=card
+    :h1: child={greeting(model)} :!h1:
+    :input: placeholder="Your name" aria-label="Your name" on:input=Msg.Typed(value) :!input:
+    :p: child={to_string(len(model.name)) + " characters so far"} :!p:
+:!div:

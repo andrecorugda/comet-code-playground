@@ -1,0 +1,16 @@
+// A function says what it takes and what it gives back, and the
+// compiler holds every call to it.
+
+pure function area(width: Int, height: Int) -> Int {
+    return width * height;
+}
+
+pure function size_of(square_metres: Int) -> String {
+    if square_metres > 100 { return "large"; }
+    return "small";
+}
+
+let room: Int = area(12, 9);
+print("The room is " + to_string(room) + " square metres: " + size_of(room) + ".");
+
+// Try it: write area(12, "9") and read what the editor says.

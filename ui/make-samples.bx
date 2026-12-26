@@ -1,0 +1,183 @@
+use "std/string.bx";
+use "std/files.bx";
+use "std/os.bx";
+use "std/json.bx";
+use "bmx/burxt/bmx.bx";
+
+// Writes `ui/samples.bx` from the files in `ui/samples/`, and refuses to if any sample is broken.
+//
+//     burxt run ui/make-samples.bx        (from the repository root; `star-build` on PATH)
+//
+// The samples are real files so the tool that owns each language can judge them, and that is done
+// HERE, before anything is written: every Burxt sample must pass `burxt check`, every BMX sample
+// must render with BMX's own renderer and its values, every star sample must build with
+// `star-build`. A sample a newcomer opens first is the last place a typo should be found by a visitor.
+//
+// The component cannot read files, so the samples become string literals it can carry.
+
+class Entry {
+    id: String,
+    lang: String,
+    level: Int,
+    title: String,
+    blurb: String,
+    file: String,
+    values: String,
+}
+
+// A Burxt string literal holding `text` exactly.
+pure function literal(text: String) -> String allocates {
+    let mutable out: String = "\"";
+    let mutable i: Int = 0;
+    while i < len(text) {
+        let b: Int = byte_at(text, i);
+        if b == 92 { out = out + "\\\\"; }
+        else if b == 34 { out = out + "\\\""; }
+        else if b == 123 { out = out + "\\\{"; }
+        else if b == 125 { out = out + "\\\}"; }
+        else if b == 10 { out = out + "\\n"; }
+        else if b == 9 { out = out + "\\t"; }
+        else if b == 13 { }
+        else { out = out + byte_as_string(b); }
+        i += 1;
+    }
+    return out + "\"";
+}
+
+// The values a BMX sample is rendered with: a flat JSON object of text.
+function bindings_of(values: String) -> [Binding] allocates {
+    let mutable binds: [Binding] = [];
+    if len(string_trim(values)) == 0 { return binds; }
+    match json_parse(values) {
+        Error(e) => { }
+        Ok(v) => {
+            match v {
+                Object(fields) => {
+                    for f in fields {
+                        match json_as_text(f.value) {
+                            None => { }
+                            Some(t) => { let a: Int = push(binds, bmx_bind(f.name, t)); }
+                        }
+                    }
+                }
+                Null => { } Truth(b) => { } Number(n) => { } Text(t) => { } List(l) => { }
+            }
+        }
+    }
+    return binds;
+}
+
+// Why the sample is broken, or the empty String.
+function judged(e: Entry, source: String, values: String, scratch: String) -> String allocates touches files, commands, input {
+    let path: String = "ui/samples/" + e.file;
+    if e.lang == "burxt" {
+        let c: Capture = os_capture_status("burxt check " + file_quote(path));
+        if c.code != 0 || !string_contains(c.output + c.errors, "no errors") {
+            return string_trim(c.output + c.errors);
+        }
+        return "";
+    }
+    if e.lang == "bmx" {
+        match bmx_to_html(source, bindings_of(values)) {
+            Error(why) => { return why; }
+            Ok(html) => { return ""; }
+        }
+    }
+    let dir: String = scratch + "/" + e.id;
+    let made: Bool = file_make_directory(dir);
+    let w: Int = file_write(dir + "/Sample.sbmx", source);
+    let c2: Capture = os_capture_status("cd " + file_quote(dir) + " && star-build Sample.sbmx sample out");
+    if c2.code != 0 || !file_exists(dir + "/out/sample.wasm") {
+        return string_trim(c2.errors + "\n" + c2.output);
+    }
+    return "";
+}
+
+// Graded: a newcomer starts at level 1, each level teaches one thing, and the last is a real program.
+let entries: [Entry] = [
+    Entry { id: "burxt-1", lang: "burxt", level: 1, title: "Hello",
+        blurb: "A value with a name and a type, printed.", file: "burxt-1-hello.bx", values: "" },
+    Entry { id: "burxt-2", lang: "burxt", level: 2, title: "Functions say what they do",
+        blurb: "Every call is checked against what the function takes and gives.",
+        file: "burxt-2-functions.bx", values: "" },
+    Entry { id: "burxt-3", lang: "burxt", level: 3, title: "Money that cannot drift",
+        blurb: "Decimal<2> is exact, and rounding is a choice the type writes down.",
+        file: "burxt-3-money.bx", values: "" },
+    Entry { id: "burxt-4", lang: "burxt", level: 4, title: "Nothing forgotten",
+        blurb: "Add a variant, and every match that misses it stops compiling.",
+        file: "burxt-4-variants.bx", values: "" },
+    Entry { id: "burxt-5", lang: "burxt", level: 5, title: "A contract refuses a bad call",
+        blurb: "`requires` stops an overdraft at the door. Run it.",
+        file: "burxt-5-contract.bx", values: "" },
+    Entry { id: "burxt-6", lang: "burxt", level: 6, title: "A small app: a month of expenses",
+        blurb: "Classes, an enum, a list, exact money and a contract, together.",
+        file: "burxt-6-expenses.bx", values: "" },
+
+    Entry { id: "bmx-1", lang: "bmx", level: 1, title: "Hello",
+        blurb: "A heading and a paragraph, rendered as you type.", file: "bmx-1-hello.bmx", values: "" },
+    Entry { id: "bmx-2", lang: "bmx", level: 2, title: "Making words stand out",
+        blurb: "Strong, emphasis, code and links, one spelling each.",
+        file: "bmx-2-inline.bmx", values: "" },
+    Entry { id: "bmx-3", lang: "bmx", level: 3, title: "Lists, sections and quotes",
+        blurb: "Release notes: subheadings, a list and a block quote.",
+        file: "bmx-3-lists.bmx", values: "" },
+    Entry { id: "bmx-4", lang: "bmx", level: 4, title: "Slots filled from values",
+        blurb: "A letter whose names come from the Values tab.",
+        file: "bmx-4-slots.bmx", values: "bmx-4-slots.json" },
+    Entry { id: "bmx-5", lang: "bmx", level: 5, title: "A small app: a receipt",
+        blurb: "A real document: slots, a list, a total and a link.",
+        file: "bmx-5-receipt.bmx", values: "bmx-5-receipt.json" },
+
+    Entry { id: "star-1", lang: "star", level: 1, title: "Hello",
+        blurb: "A model, a view, and one message that changes it.",
+        file: "star-1-hello.sbmx", values: "" },
+    Entry { id: "star-2", lang: "star", level: 2, title: "A counter",
+        blurb: "Messages and an update function: a whole component.",
+        file: "star-2-counter.sbmx", values: "" },
+    Entry { id: "star-3", lang: "star", level: 3, title: "Text that follows you",
+        blurb: "Typing sends a message carrying what is in the box.",
+        file: "star-3-echo.sbmx", values: "" },
+    Entry { id: "star-4", lang: "star", level: 4, title: "A picture from your workspace",
+        blurb: "Shows the first image in your Assets.",
+        file: "star-4-card.sbmx", values: "" },
+    Entry { id: "star-5", lang: "star", level: 5, title: "A small app: a todo list",
+        blurb: "Typing, adding, a button per row, and a count of what is left.",
+        file: "star-5-todos.sbmx", values: "" },
+];
+
+let mutable scratch: String = "";
+match file_temp_directory("samples") {
+    None => { print_error("make-samples: no scratch directory"); exit(1); }
+    Some(d) => { scratch = d; }
+}
+
+let mutable broken: Int = 0;
+let mutable out: String = "// GENERATED by `burxt run ui/make-samples.bx` from the files in ui/samples/. Do not edit.\n"
+    + "// Every sample here passed its own language's tool when this file was written.\n\n";
+out = out + "class Sample \{ id: String, lang: String, level: Int, title: String, blurb: String, source: String, values: String \}\n\n";
+out = out + "pure function all_samples() -> [Sample] allocates \{\n    return [\n";
+for e in entries {
+    let source: String = read_file("ui/samples/" + e.file);
+    let mutable values: String = "";
+    if len(e.values) > 0 { values = read_file("ui/samples/" + e.values); }
+    let why: String = judged(e, source, values, scratch);
+    if len(why) > 0 {
+        print_error("BROKEN " + e.file + ":\n" + why + "\n");
+        broken += 1;
+    } else {
+        print("ok  " + e.file);
+    }
+    out = out + "        Sample \{ id: " + literal(e.id) + ", lang: " + literal(e.lang)
+        + ", level: " + to_string(e.level)
+        + ", title: " + literal(e.title) + ", blurb: " + literal(e.blurb) + ",\n"
+        + "            source: " + literal(source) + ",\n"
+        + "            values: " + literal(values) + " \},\n";
+}
+out = out + "    ];\n\}\n";
+
+if broken > 0 {
+    print_error("make-samples: " + to_string(broken) + " sample(s) broken, so ui/samples.bx was NOT written.");
+    exit(1);
+}
+let w: Int = file_write("ui/samples.bx", out);
+print("wrote ui/samples.bx with " + to_string(len(entries)) + " samples");

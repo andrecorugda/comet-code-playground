@@ -78,14 +78,6 @@ if !file_exists(root + "/index.html") {
     print_error("comet-serve: no " + root + "/index.html — run this from the repository root");
     exit(2);
 }
-// **Named, because a stale engine is the failure this cannot see.** `engine.js` fetches
-// `comet-engine.wasm`; if the build block was followed only as far as `entry.o`, the module served here
-// is whatever was committed and the page looks fine while testing nothing new.
-if !file_exists(root + "/comet-engine.wasm") {
-    print_error("comet-serve: no " + root + "/comet-engine.wasm — the engine is not linked yet");
-    exit(2);
-}
-
 print("serving " + root + " on http://localhost:" + to_string(port));
 let site: Site = Site { root: root };
 let handler: dynamic Handler = site;
