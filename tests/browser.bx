@@ -272,7 +272,11 @@ function centre(mutable cdp: Cdp, selector: String) -> String allocates touches 
     return look(cdp, "(() => \{ const e = document.querySelector(" + q(selector) + "); if (!e) return '';"
         + " e.scrollIntoView(\{block: 'nearest'\}); const b = e.getBoundingClientRect();"
         + " if (b.width === 0 || b.height === 0) return '';"
-        + " return Math.round(b.left + b.width / 2) + ',' + Math.round(b.top + b.height / 2); \})()");
+        // The middle of the part ON SCREEN: an editor holding a long program is taller than the window,
+        // and the middle of the whole element is then a point no click can reach.
+        + " const top = Math.max(b.top, 0), bottom = Math.min(b.bottom, innerHeight);"
+        + " if (bottom <= top) return '';"
+        + " return Math.round(b.left + b.width / 2) + ',' + Math.round((top + bottom) / 2); \})()");
 }
 
 function xy(at: String, i: Int) -> Int allocates {
