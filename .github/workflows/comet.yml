@@ -31,14 +31,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: System packages (OpenSSL headers, a wasm linker)
+      - name: System packages (OpenSSL headers)
         run: |
           set -o pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev lld
-          # star-build links wasm with `wasm-ld`; Ubuntu's lld puts it under llvm-18 only.
-          command -v wasm-ld >/dev/null || sudo ln -s /usr/lib/llvm-18/bin/wasm-ld /usr/local/bin/wasm-ld
-          wasm-ld --version
+          sudo apt-get install -y --no-install-recommends libssl-dev
 
       - name: Burxt 1.8.0, the published release, checked against SHA256SUMS
         # Exactly deploy/README.md step 3, so the guide's install is exercised on every push.
@@ -98,9 +95,24 @@ jobs:
           cmp web/reconcile.js "$STAR_DIR/examples/reconcile.js"
           echo "web/app.js and web/reconcile.js are star's own"
 
+      - name: The wasm linker star-build uses by default, pinned
+        # star-build links with the first `rust-lld` under ~/.rustup, else `wasm-ld`. The bytes depend on
+        # the linker: the first run of this workflow linked with Ubuntu's wasm-ld 18 and differed from the
+        # committed file (linked with Rust 1.97.1's LLD 22.1.6) at byte 729. So CI links with exactly the
+        # linker the page was built with. Only the linker binary is used; nothing here compiles Rust.
+        # `1.97.1-…` sorts before the runner's `stable-…`, which is how star-build finds it first; the
+        # step checks that rather than trusting the sort.
+        run: |
+          set -o pipefail
+          rustup toolchain install 1.97.1 --profile minimal
+          first=$(ls "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld | head -1)
+          echo "star-build will link with $first"
+          case "$first" in */toolchains/1.97.1-*) ;; *) echo "not the pinned linker"; exit 1 ;; esac
+          "$first" -flavor wasm --version
+
       - name: web/playground.wasm is what Playground.sbmx builds to
-        # Measured before this was written: two builds in different directories gave the same sha256 as
-        # the committed file, so the build is deterministic and the comparison is exact.
+        # Deterministic given the linker: two local builds in different directories gave the committed
+        # file's sha256, so the comparison is exact.
         run: |
           set -o pipefail
           work="$RUNNER_TEMP/page"
