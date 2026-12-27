@@ -20,7 +20,11 @@ pure function greeting(m: Model) -> String allocates {
 }
 
 pure function to_text(m: Model) -> String { return m.name; }
-function from_text(text: String) -> Model { return Model { name: text }; }
+// The page starts with `{}`, which means nothing has been typed yet.
+function from_text(text: String) -> Model {
+    if text == "\{\}" { return Model { name: "" }; }
+    return Model { name: text };
+}
 ===
 
 ===style.local

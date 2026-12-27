@@ -13,9 +13,10 @@ pure function update(msg: Msg, m: Model) -> Model {
     }
 }
 
+// The page starts with `{}`, which means nothing has been written down yet.
 pure function to_text(m: Model) -> String { return m.name; }
 function from_text(text: String) -> Model {
-    if len(text) == 0 { return Model { name: "star" }; }
+    if len(text) == 0 || text == "\{\}" { return Model { name: "star" }; }
     return Model { name: text };
 }
 ===
