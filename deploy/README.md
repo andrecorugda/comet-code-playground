@@ -278,6 +278,32 @@ sudo systemctl restart comet
 restart drops connections that are open at that moment, which takes about a second. To update
 Burxt itself, repeat step 3 and then rebuild comet.
 
+## 13. Without Docker: the native sandbox
+
+Burxt runs natively on any Linux, and Docker was never what made a run possible: it was what kept a
+stranger's run away from the machine. The same walls come from Linux itself, so comet can build them
+without Docker:
+
+```sh
+COMET_BACKEND=native ./comet --port 8090 --data /var/lib/comet
+```
+
+Each run then gets its own empty root: its folder at `/work`, a private `/tmp`, read-only system and
+tool folders, no network, no view of other processes, no privileges (`unshare`, `pivot_root`,
+`setpriv`), plus the deadline, memory and file-size limits, and `TasksMax` where a user systemd
+answers. `tests/server.bx` checks that a host file does not exist for the program, that there is no
+network, and that `/usr` is read-only.
+
+- **It needs unprivileged user namespaces.** `unshare --user --map-root-user true` must succeed as the
+  comet user. Some distributions restrict them (Ubuntu 24.04's AppArmor setting
+  `kernel.apparmor_restrict_unprivileged_userns`); where it fails, use Docker.
+- **Tools outside `/usr`** are exposed read-only by naming their folders: `COMET_SANDBOX_PATHS` (colon
+  separated, the tools' real folders and anything they load) and `COMET_SANDBOX_PATH` (PATH inside).
+  `BURXT_LIB` is exposed automatically. star previews also need `star-build`, `star-generate` and
+  `wasm-ld` on that PATH.
+- **For a public server, Docker remains the default.** It caps processes even where no user systemd
+  runs; natively, a fork bomb is bounded only where `systemd-run --user` works.
+
 ## 12. The abuse limits, and where to tune them
 
 | Limit | Value | Where |

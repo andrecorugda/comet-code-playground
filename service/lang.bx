@@ -1190,7 +1190,11 @@ function run_bmx(store: Store, source: String, bindings: String, workspace: Stri
 // server was started in (the repository root — `app.bx` starts it there).
 const ENVIRONMENTS: String = "environments";
 
-function provisioned(store: Store, env: String) -> String touches files {
+function provisioned(store: Store, env: String) -> String touches files, input {
+    // Natively there is no image to provision: the tools on PATH are the sandbox.
+    if native_backend() {
+        return "native";
+    }
     match file_read_maybe(store.root + "/" + env + ".json") {
         None => { return ""; }
         Some(text) => {

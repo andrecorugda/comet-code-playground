@@ -1652,6 +1652,49 @@ if len(octets) == 4 && octets[0] != "127" {
         "this machine has no outside IPv4 address to connect from");
 }
 
+print("");
+print("native: a real sandbox without Docker (COMET_BACKEND=native)");
+// The same comet, building each run's sandbox itself from Linux namespaces. The tools it needs inside
+// are wherever this machine keeps them, so their folders are exposed read-only by name.
+let found_burxt: Capture = os_capture_status("dirname \"$(readlink -f \"$(command -v burxt)\")\"");
+let tool_dir: String = string_trim(found_burxt.output);
+let lib_dir: String = os_env_or("BURXT_LIB", "/usr/local/lib/burxt");
+let can_unshare: Capture = os_capture_status("unshare --user --map-root-user --mount --net --pid --fork true 2>&1");
+let n_port: Int = free_port();
+let n_data: String = scratch + "/data-native";
+let n_canary: String = scratch + "/canary.txt";
+let n_wrote: Int = file_write(n_canary, "NATIVE-CANARY-7d1f");
+let n_started: Capture = os_capture_status("COMET_BACKEND=native COMET_SANDBOX_PATHS=" + quoted(tool_dir)
+    + " COMET_SANDBOX_PATH=" + quoted(tool_dir + ":/usr/local/bin:/usr/bin:/bin") + " BURXT_LIB=" + quoted(lib_dir)
+    + " " + quoted(binary) + " --port " + to_string(n_port) + " --workers 3 --data " + quoted(n_data)
+    + " >" + quoted(scratch + "/native.log") + " 2>&1 & echo $!");
+let mutable n_up: Bool = false;
+let mutable n_tries: Int = 0;
+while n_tries < 50 && !n_up {
+    n_up = get(n_port, "/api/status").status == 200;
+    if !n_up {
+        let slept: Bool = os_sleep(100);
+    }
+    n_tries += 1;
+}
+let n_status: Reply = get(n_port, "/api/status");
+let n1: Int = check(tally, can_unshare.code == 0 && contains(n_status.body, "\"burxt\":\{\"check\":true,\"run\":true"),
+    "this machine allows unprivileged namespaces, and a native comet says Burxt can run",
+    "unshare: " + clip(can_unshare.output) + " / status: " + clip(n_status.body));
+let n_algo: String = "function gcd(a: Int, b: Int) -> Int\n    requires a >= 0\n    requires b >= 0\n\{\n    let mutable x: Int = a;\n    let mutable y: Int = b;\n    while y != 0 \{\n        let t: Int = remainder(x, y);\n        x = y;\n        y = t;\n    \}\n    return x;\n\}\nprint(\"gcd = \" + to_string(gcd(1071, 462)));\n";
+let n_ran: String = await_run(n_port, run_id_of(post(n_port, "/api/run", check_body("burxt", n_algo, ""), "10.8.0.1").body), 60);
+let n2: Int = check(tally, contains(n_ran, "gcd = 21"), "natively, a Burxt program runs in its jail and prints the right answer", clip(n_ran));
+let n_read: String = "use \"std/files.bx\";\nmatch file_read_maybe(" + json_string(n_canary) + ") \{\n    None => \{ print(\"unreadable\"); \}\n    Some(t) => \{ print(t); \}\n\}\n";
+let n_read_ran: String = await_run(n_port, run_id_of(post(n_port, "/api/run", check_body("burxt", n_read, ""), "10.8.0.2").body), 60);
+let n3: Int = check(tally, contains(n_read_ran, "unreadable") && !contains(n_read_ran, "NATIVE-CANARY"),
+    "a file on the host, outside the jail, does not exist for the program", clip(n_read_ran));
+let n_probe: String = "use \"std/os.bx\";\nlet c: Capture = os_capture_status(\"(getent hosts example.com >/dev/null && echo NET-OPEN) || echo no-network; touch /usr/comet-probe 2>&1 || true; ls /proc | grep -c '^[0-9]'\");\nprint(c.output + c.errors);\n";
+let n_probe_ran: String = await_run(n_port, run_id_of(post(n_port, "/api/run", check_body("burxt", n_probe, ""), "10.8.0.3").body), 60);
+let n4: Int = check(tally, contains(n_probe_ran, "no-network") && !contains(n_probe_ran, "NET-OPEN")
+    && contains(n_probe_ran, "Read-only file system"),
+    "inside, there is no network and the system folders are read-only", clip(n_probe_ran));
+let n_stopped: Capture = os_capture_status("kill " + string_trim(n_started.output) + " 2>/dev/null; sleep 1; true");
+
 let stopped: Capture = os_capture_status("kill " + master + " 2>/dev/null; sleep 1.5; true");
 let lingering: Capture = os_capture_status("ps -o pid= --ppid " + master + " 2>/dev/null | wc -l");
 let x_stop: Int = check(tally, string_to_int(string_trim(lingering.output), 1) == 0,

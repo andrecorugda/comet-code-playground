@@ -840,7 +840,7 @@ function serve_preview(ctx: Context, request: HttpRequest, rest: String) -> Http
     }
 }
 
-function api_status(ctx: Context) -> HttpResponse touches files {
+function api_status(ctx: Context) -> HttpResponse touches files, input {
     let burxt: Bool = len(provisioned(ctx.store, "burxt")) > 0;
     let star: Bool = len(provisioned(ctx.store, "star")) > 0;
     return json_answer(200, "\{\"burxt\":\{\"check\":true,\"run\":" + json_bool(burxt) + "\},"

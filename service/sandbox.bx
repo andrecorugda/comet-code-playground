@@ -676,6 +676,95 @@ function run_docker(d: Declaration, reference: String, work: String, scratch: St
         exit: exit_code, ms: ms, timed_out: killed, why: why };
 }
 
+// ---- native: a real sandbox without Docker -------------------------------------------------------
+//
+// **Burxt runs natively on any Linux, so Docker is not what makes a run possible: it is what makes a
+// stranger's run safe**, and Docker's safety is not Docker's own. It is Linux namespaces, which any
+// program may ask for. Andre (2026-12-27): "burxt is made to run on any linux machine", and "can't you
+// do folders and files like a real sandbox". So `COMET_BACKEND=native` builds the sandbox itself:
+//
+//   - `unshare --user --mount --net --pid`: no root needed; the run gets its own mount table, no
+//     network at all, and a process list holding only itself;
+//   - `NATIVE_JAIL` (below): a fresh empty root on tmpfs, holding only the run's own folder at `/work`,
+//     a private `/tmp`, `/proc` for itself, four device files, and READ-ONLY system and tool
+//     directories; then `pivot_root` and the old root unmounted, so the rest of the disk is not
+//     hidden but gone from the run's world;
+//   - `setpriv`: every capability dropped and no new privileges, so nothing inside can undo the above;
+//   - a deadline, `ulimit -v` memory and `ulimit -f` file size; and where a user systemd answers, a
+//     scope with `TasksMax` and `MemoryMax`, which is what stops a fork bomb.
+//
+// Measured inside (2026-12-27): `ls /home/andre` shows only the exposed tool folders, `.bashrc` is "No
+// such file", writing `/usr` is "Read-only file system", `/proc` lists 3 processes, and a DNS lookup
+// fails. Burxt runs print and star builds to wasm in the same jail.
+//
+// Configuration: `COMET_SANDBOX_PATHS`, host paths exposed read-only at the same path (the tools when
+// they are not under /usr, their libraries, BURXT_LIB); `COMET_SANDBOX_PATH`, the PATH inside.
+const NATIVE_MEMORY_KB: Int = 4194304;
+const NATIVE_TASKS_MAX: Int = 256;
+const NATIVE_JAIL: String = "set -e\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nR=\"$JAIL_ROOT\"\nmkdir -p \"$R\"\nmount -t tmpfs -o size=16m,mode=755 tmpfs \"$R\"\nmkdir -p \"$R/tmp\"\nmount -t tmpfs -o size=64m tmpfs \"$R/tmp\"\nfor p in /usr /lib /lib64 /lib32 /bin /sbin /etc/alternatives /etc/ld.so.cache $JAIL_EXTRA; do\n  [ -e \"$p\" ] || continue\n  if [ -L \"$p\" ] && [ \"$\{p#/usr\}\" = \"$p\" ] && [ \"$(dirname \"$p\")\" = \"/\" ]; then ln -s \"$(readlink \"$p\")\" \"$R$p\"; continue; fi\n  if [ -d \"$p\" ]; then mkdir -p \"$R$p\"; else mkdir -p \"$R$(dirname \"$p\")\"; : > \"$R$p\"; fi\n  mount --rbind \"$p\" \"$R$p\"\n  mount -o remount,bind,ro \"$R$p\"\ndone\nmkdir -p \"$R/work\" \"$R/tmp\" \"$R/proc\" \"$R/dev\" \"$R/.old\"\nmount --bind \"$JAIL_WORK\" \"$R/work\"\nmount -t proc proc \"$R/proc\"\nfor d in null zero urandom random; do : > \"$R/dev/$d\"; mount --bind \"/dev/$d\" \"$R/dev/$d\"; done\ncd \"$R\"\npivot_root . .old\numount -l /.old\nrmdir /.old\ncd /work\nexec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all --reuid=0 \\\n  env -i PATH=\"$JAIL_PATH\" BURXT_LIB=\"$JAIL_LIB\" HOME=/tmp STAR_GENERATE=star-generate \"$@\"\n";
+
+// True when this comet builds its sandboxes itself rather than through Docker.
+function native_backend() -> Bool touches input {
+    return os_env_or("COMET_BACKEND", "") == "native";
+}
+
+// One word of an environment's command, for the native jail: a tool the Docker image installed in
+// `/usr/local/bin` is the one on the jail's PATH. `/work` needs no change: the jail has one.
+pure function native_word(word: String) -> String allocates {
+    return string_replace(word, "/usr/local/bin/", "");
+}
+
+function run_native(d: Declaration, work: String, scratch: String, assets: String) -> Outcome
+        allocates touches commands, files, input, clock {
+    let seconds: Int = seconds_for(d.timeout_ms);
+    let out_path: String = scratch + "/stdout";
+    let err_path: String = scratch + "/stderr";
+    if len(assets) > 0 {
+        let copied: Capture = os_capture_status("mkdir -p " + quoted(work + "/assets") + " && cp -R "
+            + quoted(assets) + "/. " + quoted(work + "/assets") + "/ 2>/dev/null; true");
+    }
+    let wrote: Int = file_write(scratch + "/jail.sh", NATIVE_JAIL);
+    let mutable words: [String] = [];
+    let mutable i: Int = 0;
+    while i < len(d.argv) {
+        let added: Int = push(words, native_word(d.argv[i]));
+        i += 1;
+    }
+    let lib: String = os_env_or("BURXT_LIB", "/usr/local/lib/burxt");
+    let extra: String = string_replace(os_env_or("COMET_SANDBOX_PATHS", ""), ":", " ") + " " + lib;
+    let inside_path: String = os_env_or("COMET_SANDBOX_PATH", "/usr/local/bin:/usr/bin:/bin");
+    let mutable scope: String = "";
+    if os_capture_status("systemd-run --user --scope --quiet true >/dev/null 2>&1").code == 0 {
+        scope = "systemd-run --user --scope --quiet -p TasksMax=" + to_string(NATIVE_TASKS_MAX)
+            + " -p MemoryMax=" + to_string(NATIVE_MEMORY_KB) + "K -p MemorySwapMax=0 ";
+    }
+    let started: Int = micros_now();
+    let ran: Capture = os_capture_status("JAIL_ROOT=" + quoted(scratch + "/root")
+        + " JAIL_WORK=" + quoted(work) + " JAIL_EXTRA=" + quoted(extra)
+        + " JAIL_PATH=" + quoted(inside_path) + " JAIL_LIB=" + quoted(lib) + " "
+        + scope + "unshare --user --map-root-user --mount --net --pid --fork --kill-child sh "
+        + quoted(scratch + "/jail.sh") + " sh -c 'ulimit -v " + to_string(NATIVE_MEMORY_KB)
+        + " && ulimit -f " + to_string(divide_floor(RUN_FILE_MAX_BYTES, 512))
+        + " && exec timeout -k 2 " + to_string(seconds) + "s \"$@\"' sh " + joined(words)
+        + " >" + quoted(out_path) + " 2>" + quoted(err_path) + " </dev/null; echo $?");
+    let ended: Int = micros_now();
+    let mutable ms: Int = 0;
+    if started >= 0 && ended >= 0 {
+        ms = elapsed_ms(started, ended);
+    }
+    let code: Int = string_to_int(string_trim(ran.output), 0 - 1);
+    let killed: Bool = code == 124 || code == 137;
+    let mutable why: String = "";
+    if killed {
+        why = "killed at the " + to_string(seconds) + "s deadline";
+    }
+    if wrote < 0 {
+        why = "cannot write this run's sandbox script";
+    }
+    return Outcome { ok: !killed && wrote >= 0, stdout: read_capped(out_path, "output"),
+        stderr: read_capped(err_path, "error output"), exit: code, ms: ms, timed_out: killed, why: why };
+}
+
 function run_vercel(d: Declaration, reference: String, work: String, scratch: String) -> Outcome
         allocates touches commands, files, input, clock {
     let seconds: Int = seconds_for(d.timeout_ms);
@@ -743,7 +832,7 @@ function run_source(d: Declaration, reference: String, source: String) -> Outcom
             why: d.why };
     }
     let which: String = backend();
-    if which != "docker" && which != "vercel" {
+    if which != "docker" && which != "vercel" && which != "native" {
         return Outcome { ok: false, stdout: "", stderr: "", exit: 0 - 1, ms: 0, timed_out: false,
             why: "no sandbox backend, so nothing ran. This refuses rather than reporting an empty run"
                 + " as a successful one" };
@@ -776,6 +865,9 @@ function run_source(d: Declaration, reference: String, source: String) -> Outcom
             if which == "docker" {
                 return run_docker(d, reference, work, scratch, "");
             }
+            if which == "native" {
+                return run_native(d, work, scratch, "");
+            }
             return run_vercel(d, reference, work, scratch);
         }
     }
@@ -802,7 +894,7 @@ function run_staged(d: Declaration, reference: String, source: String, assets: S
             timed_out: false, why: d.why } };
     }
     let which: String = backend();
-    if which != "docker" {
+    if which != "docker" && which != "native" {
         // Vercel runs take the same steps through `run_source`; the server's own runs are local.
         return Staged { outcome: Outcome { ok: false, stdout: "", stderr: "", exit: 0 - 1, ms: 0,
             timed_out: false, why: "the sandbox is not running on this server (no Docker), so nothing"
@@ -826,7 +918,11 @@ function run_staged(d: Declaration, reference: String, source: String, assets: S
                     let noted: Int = file_write(named,
                         "comet-run-" + substring(scratch, slash + 1, len(scratch) - slash - 1));
                 }
-                outcome = run_docker(d, reference, work, scratch, assets);
+                if which == "native" {
+                    outcome = run_native(d, work, scratch, assets);
+                } else {
+                    outcome = run_docker(d, reference, work, scratch, assets);
+                }
             }
             if len(collect) > 0 && len(into) > 0 {
                 let copied: Capture = os_capture_status("mkdir -p " + quoted(into)
