@@ -73,6 +73,8 @@ use "std/os.bx";
 use "std/tls.bx";
 use "std/cgi.bx";
 use "std/zip.bx";
+use "std/deflate.bx";
+use "std/hash.bx";
 use "lang.bx";
 use "mcp.bx";
 
@@ -481,6 +483,87 @@ function file_response(path: String, kind: String) -> Option<HttpResponse> touch
     }
 }
 
+// ---- the page, compressed ------------------------------------------------------------------------
+//
+// **The page's files go out gzipped to a browser that accepts it**, as a Node or nginx server would:
+// the WebAssembly module is a megabyte and gzips to about a third. They are compressed ONCE, when
+// comet starts, into `<data>/gz/`, with Burxt's own DEFLATE (`std/deflate.bx`) and CRC-32
+// (`std/hash.bx`) — so a request only reads a file, and a page that changes is recompressed by the
+// restart that serves it. Fonts and images are already compressed and are sent as they are.
+
+pure function compressible(path: String) -> Bool {
+    return string_ends_with(path, ".wasm") || string_ends_with(path, ".js") || string_ends_with(path, ".css")
+        || string_ends_with(path, ".html") || string_ends_with(path, ".svg") || string_ends_with(path, ".json")
+        || string_ends_with(path, ".txt");
+}
+
+// A gzip member (RFC 1952): a ten-byte header, the raw DEFLATE stream, then the CRC-32 and the length
+// of the original, both little-endian. No name and no time in the header, so the same page always
+// compresses to the same bytes.
+function gzip_bytes(data: [Int]) -> [Int] {
+    let mutable out: [Int] = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255];
+    let n: Int = deflate_into(out, data);
+    let crc: Int = crc32(data);
+    let size: Int = len(data);
+    let mutable k: Int = 0;
+    while k < 4 {
+        let a: Int = push(out, bit_and(shift_right_zeros(crc, 8 * k), 255));
+        k += 1;
+    }
+    k = 0;
+    while k < 4 {
+        let b: Int = push(out, bit_and(shift_right_zeros(size, 8 * k), 255));
+        k += 1;
+    }
+    return out;
+}
+
+// Every compressible file of the page, top level and one folder down, into `<gz_root>/`. Answers how
+// many were written.
+function compress_page(web: String, gz_root: String) -> Int touches commands, files, input {
+    let made: Bool = file_make_directory(gz_root);
+    let mutable written: Int = 0;
+    let mutable folders: [String] = [""];
+    match file_list_directory(web) {
+        None => { return 0; }
+        Some(names) => {
+            for name in names {
+                if !string_starts_with(name, ".") && file_is_directory(web + "/" + name) {
+                    let f: Int = push(folders, name + "/");
+                }
+            }
+        }
+    }
+    for folder in folders {
+        match file_list_directory(web + "/" + folder) {
+            None => { }
+            Some(names) => {
+                for name in names {
+                    let path: String = folder + name;
+                    if compressible(path) && file_is_file(web + "/" + path) {
+                        match file_read_bytes(web + "/" + path) {
+                            None => { }
+                            Some(bytes) => {
+                                let sub: Bool = file_make_directory(gz_root + "/" + folder);
+                                let w: Int = file_write(gz_root + "/" + path + ".gz", from_bytes(gzip_bytes(bytes)));
+                                written += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return written;
+}
+
+pure function accepts_gzip(request: HttpRequest) -> Bool allocates {
+    match http_header(request, "accept-encoding") {
+        None => { return false; }
+        Some(v) => { return string_contains(string_to_lower_ascii(v), "gzip"); }
+    }
+}
+
 function serve_static(ctx: Context, request: HttpRequest) -> HttpResponse touches files {
     if request.method != "GET" && request.method != "HEAD" {
         return refusal(405, "only GET is answered here");
@@ -498,11 +581,23 @@ function serve_static(ctx: Context, request: HttpRequest) -> HttpResponse touche
         || string_contains(path, "\\") {
         return refusal(403, "that path is not part of the page");
     }
+    if compressible(path) && accepts_gzip(request) {
+        match file_response(ctx.store.root + "/gz/" + path + ".gz", content_type(path)) {
+            None => { }
+            Some(packed) => {
+                let g: HttpResponse = http_with_header(packed, "Content-Encoding", "gzip");
+                let v: HttpResponse = http_with_header(g, "Vary", "Accept-Encoding");
+                let c: HttpResponse = http_with_header(v, "Cache-Control", "no-cache");
+                return http_with_header(c, "X-Content-Type-Options", "nosniff");
+            }
+        }
+    }
     match file_response(ctx.web + "/" + path, content_type(path)) {
         None => { return refusal(404, "nothing at /" + path); }
         Some(found) => {
             let r: HttpResponse = http_with_header(found, "Cache-Control", "no-cache");
-            return http_with_header(r, "X-Content-Type-Options", "nosniff");
+            let v2: HttpResponse = http_with_header(r, "Vary", "Accept-Encoding");
+            return http_with_header(v2, "X-Content-Type-Options", "nosniff");
         }
     }
 }
@@ -1565,6 +1660,9 @@ if !acme_only && (len(driver_dir) == 0 || !file_is_file(driver_dir + "/app.js"))
     print_error("comet: star's driver was not found under .burxt/ — run `burxt fetch`. Previews will not"
         + " load until it is.");
 }
+
+// The page's files, gzipped once now; a request for one reads the result (see `compress_page`).
+let packed_count: Int = compress_page(web_dir, data_dir + "/gz");
 
 let plan: Plan = Plan { store: the_store, web: web_dir, star_driver: driver_dir, slots: slot_count,
     https_port: https_port, domain: domain, acme_root: acme_root, acme_only: acme_only,

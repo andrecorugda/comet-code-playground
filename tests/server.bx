@@ -30,6 +30,7 @@ use "std/net.bx";
 use "std/hash.bx";
 use "std/time.bx";
 use "std/encoding.bx";
+use "std/inflate.bx";
 use "../service/sandbox.bx";
 
 class Tally { ran: Int, broken: Int, skipped: Int }
@@ -462,9 +463,9 @@ function door_get(port: Int, path: String, host: String) -> String touches netwo
 // "unknown type `TlsServer`", which names the symptom and not the cause. app.bx says the same.
 pure function comet_build_advice(output: String) -> String allocates {
     if string_contains(output, "TlsServer") || string_contains(output, "tls_server_") {
-        return "comet needs Burxt 1.8.1 or later; 1.8.0 is the first release whose std/tls.bx ships"
+        return "comet needs Burxt 1.8.3 or later; 1.8.0 is the first release whose std/tls.bx ships"
             + " `tls_server_context`, and this compiler's library does not have it. Install Burxt"
-            + " 1.8.1 (deploy/README.md, step 3), or point BURXT_LIB at a 1.8.1 library.";
+            + " 1.8.3 (deploy/README.md, step 3), or point BURXT_LIB at a 1.8.3 library.";
     }
     if string_contains(output, "lssl") || string_contains(output, "lcrypto")
         || string_contains(output, "undefined reference to `SSL_") {
@@ -563,6 +564,33 @@ if up {
             && size_ok && substring(wasm.body, 1, 3) == "asm",
             "a .wasm is served as application/wasm, byte for byte",
             to_string(wasm.status) + " " + header_of(wasm, "content-type") + " " + to_string(len(wasm.body)));
+    }
+    // A browser that accepts gzip gets the module compressed (by comet's own DEFLATE, at start-up),
+    // and the bytes inflate back to exactly the module. Asked as a browser asks, `gzip, br`.
+    if file_is_file("web/playground.wasm") {
+        let mutable ae: [HttpHeader] = [];
+        let h0: Int = push(ae, HttpHeader { name: "Accept-Encoding", value: "gzip, deflate, br" });
+        let plain: Reply = get(port, "/playground.wasm");
+        let mutable packed_ok: Bool = false;
+        let mutable note: String = "no reply";
+        match http_send_request(127, 0, 0, 1, port, "127.0.0.1", "GET", "/playground.wasm", ae, "") {
+            Error(why) => { note = why; }
+            Ok(r) => {
+                let body: [Int] = to_bytes(r.body);
+                let mutable enc: String = "";
+                for h in r.headers { if string_to_lower_ascii(h.name) == "content-encoding" { enc = h.value; } }
+                let mutable out: [Int] = [];
+                let mutable n: Int = 0 - 1;
+                if len(body) > 18 && body[0] == 31 && body[1] == 139 { n = inflate_into(out, body, 10); }
+                packed_ok = enc == "gzip" && n == len(plain.body) && from_bytes(out) == plain.body
+                    && len(body) * 2 < len(plain.body);
+                note = enc + ", " + to_string(len(body)) + " bytes for " + to_string(len(plain.body)) + ", inflated "
+                    + to_string(n);
+            }
+        }
+        let x2g: Int = check(tally, packed_ok,
+            "the page's module goes out gzipped to a browser that accepts it, and inflates back to the same bytes",
+            note);
     }
     // The client normalises nothing, so this path reaches the server exactly as written.
     let climb: String = raw(port, "GET /../service/comet.bx HTTP/1.1\r\nHost: x\r\n\r\n");
