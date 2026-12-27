@@ -136,6 +136,9 @@ jobs:
         run: |
           set -o pipefail
           docker info --format 'docker {{.ServerVersion}}'
+          # The native sandbox is made of unprivileged user namespaces, which Ubuntu 24.04's AppArmor
+          # forbids by default. An administrator allows them; this runner is ours to administer.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           burxt build tests/server.bx -o "$RUNNER_TEMP/server-test"
           status=0
           # In its own session: a signal sent to the test's process group must not also kill this shell,

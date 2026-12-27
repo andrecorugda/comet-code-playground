@@ -1371,6 +1371,20 @@ let slot_count: Int = option_int("--sandboxes", 4);
 let data_dir: String = option_text("--data", "state");
 let web_dir: String = option_text("--web", "web");
 let provision_only: Bool = option_flag("--provision");
+// **A native comet that cannot build its sandbox does not start.** Some distributions forbid the
+// unprivileged namespaces it is made of (Ubuntu 24.04's AppArmor default; measured on GitHub's runner
+// 2026-12-27: "write failed /proc/self/uid_map: Operation not permitted"). Every run would then be
+// refused, which is safe but a server that says it can run and never does is a lie to its visitors.
+if native_backend() && !provision_only {
+    let probe: Capture = os_capture_status("unshare --user --map-root-user --mount --net --pid --fork true 2>&1");
+    if probe.code != 0 {
+        print_error("comet: COMET_BACKEND=native needs unprivileged user namespaces, and this machine refuses"
+            + " them (" + string_trim(probe.output) + "). On Ubuntu 24.04 an administrator allows them with"
+            + " `sysctl kernel.apparmor_restrict_unprivileged_userns=0`; otherwise run with Docker."
+            + " See deploy/README.md, section 13.");
+        exit(2);
+    }
+}
 if listen_port < 1 || listen_port > 65535 || worker_count < 1 || worker_count > 256 || slot_count < 1 || len(data_dir) == 0 {
     print_error("comet: --port must be 1–65535, --workers 1–256, --sandboxes at least 1, --data a"
         + " directory");
