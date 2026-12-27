@@ -53,6 +53,15 @@ jobs:
           burxt --version
           burxt --version | grep -q '^burxt 1\.8\.1'
 
+      - name: The sandbox images install the Burxt comet is tested with
+        # They pinned 1.7.0 for a release after comet moved to 1.8.1, and nothing compared the two.
+        run: |
+          set -o pipefail
+          want="releases/download/v$(burxt --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)/"
+          found=$(grep -ohE 'releases/download/v[0-9.]+/' environments/*.json | sort -u)
+          echo "tested with: $want  images install: $found"
+          test "$found" = "$want"
+
       - name: burxt fetch (star and bmx at the commits burxt.lock records)
         run: |
           set -o pipefail

@@ -618,9 +618,9 @@ pure function update(msg: Msg, m: Model) -> Model allocates {
         }
         Theme => {
             let mutable n: Model = m;
-            if m.theme == "system" { n.theme = "light"; }
-            else if m.theme == "light" { n.theme = "dark"; }
-            else { n.theme = "system"; }
+            if m.theme == "light" { n.theme = "dark"; }
+            else if m.theme == "dark" { n.theme = "system"; }
+            else { n.theme = "light"; }
             return n;
         }
         Disconnect => {
@@ -1455,7 +1455,7 @@ function from_text(text: String) -> Model allocates {
         bottom: or_default(jtext(v, "bottom"), "problems"),
         mtab: or_default(jtext(v, "mtab"), "code"),
         sheet: jtext(v, "sheet"),
-        theme: or_default(jtext(v, "theme"), "system"),
+        theme: or_default(jtext(v, "theme"), "light"),
         assets: assets_in(v, "assets"),
         agent: jbool(v, "agent"),
         agent_seen: jbool(v, "agent_seen"),
@@ -1971,7 +1971,7 @@ pure function filebar_name(m: Model) -> String allocates {
                     :iframe: class=frame title="Preview" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc={{ preview_doc(model.html) }} :!iframe:
                 :!if:
                 :if: model.lang == "star" && len(model.preview) > 0
-                    :iframe: class=frame title="Preview" sandbox="allow-scripts" src={{ model.preview }} :!iframe:
+                    :iframe: class=frame title="Preview" sandbox="allow-scripts allow-forms" src={{ model.preview }} :!iframe:
                 :!if:
                 :if: !has_preview(model) && !busy(model)
                     :div: class=hero

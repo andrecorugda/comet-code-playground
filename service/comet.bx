@@ -834,7 +834,7 @@ function serve_preview(ctx: Context, request: HttpRequest, rest: String) -> Http
     match file_response(path, content_type(file)) {
         None => { return refusal(404, "no such preview file"); }
         Some(found) => {
-            let r: HttpResponse = http_with_header(found, "Content-Security-Policy", "sandbox allow-scripts");
+            let r: HttpResponse = http_with_header(found, "Content-Security-Policy", "sandbox allow-scripts allow-forms; form-action 'none'");
             return http_with_header(r, "Cache-Control", "no-cache");
         }
     }
@@ -1456,7 +1456,13 @@ if !acme_only && !file_is_file(web_dir + "/index.html") {
 
 // star's driver, from the package `burxt fetch` put in `.burxt/`. A preview needs it; everything else
 // does not, so its absence is said once here and previews answer 404 rather than the server refusing.
-let driver_found: Capture = os_capture_status("ls -d .burxt/packages/*star-burxt*/examples 2>/dev/null | head -1");
+// **The driver of the star `burxt.lock` pins, and no other.** This was `ls -d …*star-burxt* | head -1`,
+// which is alphabetical: a machine that had fetched star 0.2.0 before upgrading served 0.2.0's driver
+// to 0.3.0 pages, and that driver predates the rule that an event reaches only the handler declared
+// for it. Measured 2026-12-27: clicking a text box typed "318,113" into it, Enter added a todo called
+// "Enter". A fresh clone holds one star, which is why no suite saw it.
+let driver_found: Capture = os_capture_status("tag=$(awk '$1 == \"package\" && $2 == \"star\" \{ print $4 \}' burxt.lock"
+    + " 2>/dev/null | tr . -); [ -n \"$tag\" ] && ls -d .burxt/packages/*star-burxt-\"$tag\"/examples 2>/dev/null | head -1");
 let driver_dir: String = string_trim(driver_found.output);
 if !acme_only && (len(driver_dir) == 0 || !file_is_file(driver_dir + "/app.js")) {
     print_error("comet: star's driver was not found under .burxt/ — run `burxt fetch`. Previews will not"
