@@ -932,3 +932,20 @@ button.trow.sample:hover { background: var(--hair); }
 a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 .sheet.samples { width: min(600px, calc(100vw - 32px)); }
 .ex-cols { grid-template-columns: 1fr; }
+
+/* ---- phones, again ------------------------------------------------------------------------------- */
+/* The toolbar and panes above were restyled after the phone rules, and a later rule of the same weight
+ * wins, so on a phone the desktop grid came back: three toolbar columns on top of each other and an
+ * editor squeezed beside an empty pane. The phone layout is restated here, last, so it wins again. */
+@media (max-width: 760px) {
+  .app { grid-template-rows: auto minmax(0, 1fr) 56px; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; }
+  .brand { flex: 1; min-width: 0; }
+  .tools { gap: 4px; }
+  .seg { order: 3; width: 100%; justify-self: stretch; }
+  .seg-btn { flex: 1; min-width: 0; padding: 0 8px; }
+  .work { grid-template-columns: minmax(0, 1fr); padding: 8px 8px 0; }
+  .status { display: none; }
+  .tree-hint { display: none; }
+  .tree { max-height: 96px; }
+}
