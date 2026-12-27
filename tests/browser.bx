@@ -773,15 +773,21 @@ let c26: Int = check(tally, pf3 && pf5 && pf6 && pf8 && followed && deleted_fold
 let ga1: Bool = click(cdp, ".seg .seg-btn:nth-child(1)")
     && until(cdp, "document.querySelector('.app').className.includes('lang-burxt')", 3000);
 if docker_up {
+    // The project above is still open, with fees.bx in the editor, and Run runs a project's main.bx
+    // whichever file is showing. So the "Hello" sample first: one file, nothing else.
+    let ga1b: Bool = click(cdp, ".tools .btn.ghost")
+        && until(cdp, "!!document.querySelector('.sheet.samples .ex')", 2000)
+        && click(cdp, ".sheet.samples .ex")
+        && until(cdp, "document.querySelectorAll('.tree .trow:not(.sample)').length === 1", 3000);
     let ga2: Bool = clear_editor(cdp);
     let ga3: Int = type_text(cdp, algo);
     let ga4: Bool = until(cdp, "document.querySelector('.ed').value.includes('primes below 50')", 3000)
         && click(cdp, ".btn.run");
     let printed: Bool = until(cdp, "(document.querySelector('.out')?.innerText ?? '').includes('primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47')", 60000);
     let console_said: String = look(cdp, "(document.querySelector('.out')?.innerText ?? '') + ' | ' + (document.querySelector('.err')?.innerText ?? '')");
-    let c24: Int = check(tally, ga1 && printed && contains(console_said, "gcd(1071, 462) = 21"),
+    let c24: Int = check(tally, ga1 && ga1b && printed && contains(console_said, "gcd(1071, 462) = 21"),
         "a sieve and Euclid's algorithm, typed in, run in the sandbox, print the right answers",
-        "console: " + clip(console_said));
+        "fresh sample: " + to_string(ga1b) + ", console: " + clip(console_said));
 } else {
     let c24: Int = skip(tally, "a sieve and Euclid's algorithm, typed in, run in the sandbox",
         "Docker does not answer here, so nothing can run");
