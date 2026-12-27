@@ -949,3 +949,39 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; }
   .tree-hint { display: none; }
   .tree { max-height: 96px; }
 }
+
+/* ---- phones: sheets, the keyboard, and the gutter ----------------------------------------------- */
+/* Andre (2026-12-28): "the modals in phone, the keyboard zoom when you type in iphone". Three causes:
+ * - the sheets were restyled after the phone rules (`.sheet.samples`, `.sheet.file-sheet`, the macOS
+ *   radius and padding), so on a phone a sheet came back inset, with a gap on one side and floating
+ *   corners. They are restated here, last, as bottom sheets edge to edge.
+ * - iOS Safari zooms the page into any field whose text is under 16px, and the editor is 12.5px. The
+ *   page tells iOS not to (index.html, `maximum-scale` on iOS alone, where pinching still zooms), and
+ *   a sheet's own fields are 16px on a phone besides.
+ * - iOS does not shrink the page for the keyboard, so a sheet pinned to the bottom went under it.
+ *   index.html writes the keyboard's height to --kb and the visible height to --vvh, from the visual
+ *   viewport; the sheet stands on the keyboard and is never taller than what is visible. */
+@media (max-width: 760px) {
+  .sheet, .sheet.samples, .sheet.save-sheet, .sheet.file-sheet, .sheet.agent-sheet {
+    top: auto; left: 0; right: 0; bottom: var(--kb, 0px);
+    width: auto; transform: none;
+    max-height: min(88dvh, calc(var(--vvh, 100dvh) - 24px));
+    border-radius: 18px 18px 0 0; border-bottom: 0;
+    padding: 20px 18px calc(18px + env(safe-area-inset-bottom));
+    overscroll-behavior: contain;
+    animation: up var(--calm);
+  }
+  .sheet input:not([type=hidden]):not([type=file]), .sheet textarea, .sheet select { font-size: 16px; }
+  .file-sheet .file-input, .sheet .name-input { height: 40px; }
+  .sheet .btn { min-height: 40px; }
+  .sheet-head .btn.icon { min-width: 40px; }
+}
+
+/* The line numbers stay put while the code scrolls sideways beneath them, so the gutter must hide what
+ * passes under it: the glass tint was 80% opaque and the numbers 70%, and the code showed through.
+ * Solid, mixed from the same tokens, so it still reads as the pane. */
+/* Its numbers were dimmed with `opacity`, which fades the background too, so they are dimmed in the ink. */
+.gn { background: color-mix(in srgb, var(--paper) 80%, var(--stage)); opacity: 1; color: color-mix(in srgb, var(--ink-3) 70%, var(--paper)); }
+.gn.err { color: var(--bad); }
+.gn.warn { color: var(--warn); }
+.hl .r.hit .gn { color: var(--accent-ink); }

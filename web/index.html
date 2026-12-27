@@ -1,9 +1,9 @@
 <!doctype html>
-<!-- not-burxt: platform — the page a browser opens. It holds the stylesheet, the call that opens the Black Hole-packed interface, and star's own mount call, nothing of comet's: the interface is the star component in playground.wasm, and app.js and reconcile.js are star-burxt's published driver, unmodified. -->
+<!-- not-burxt: platform — the page a browser opens. It holds the stylesheet, the phone keyboard's measurements, the call that opens the Black Hole-packed interface, and star's own mount call, nothing of comet's: the interface is the star component in playground.wasm, and app.js and reconcile.js are star-burxt's published driver, unmodified. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>comet — write, check and run Burxt, BMX and star</title>
 <meta name="description" content="A code playground for the Burxt family. See errors as you type, run programs in a sandbox, preview documents and components live, start from graded samples, and let your own AI agent work alongside you.">
 <meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)">
@@ -18,6 +18,34 @@
 <link rel="modulepreload" href="app.js">
 <link rel="modulepreload" href="reconcile.js">
 <link rel="stylesheet" href="./comet.css">
+<script>
+  // Phones (comet.css, "phones: sheets, the keyboard, and the gutter"). iOS Safari zooms into any field
+  // under 16px, the editor among them; `maximum-scale` stops that, and on iOS alone, because there
+  // pinching still zooms while elsewhere it would turn zooming off. And iOS does not shrink the page for
+  // the keyboard (Android does, by `interactive-widget` above), so the keyboard's height goes to --kb
+  // and the visible height to --vvh, where a sheet can stand above it.
+  (() => {
+    const ios = /iP(hone|ad|od)/.test(navigator.userAgent)
+      || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (ios) {
+      const tag = document.querySelector('meta[name=viewport]');
+      tag.content = tag.content + ', maximum-scale=1';
+    }
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const root = document.documentElement.style;
+    const fit = () => {
+      // Zoomed in by a pinch, the visible part is small for another reason: leave the sheets alone.
+      const zoomed = Math.abs(vv.scale - 1) > 0.01;
+      const keyboard = zoomed ? 0 : Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop));
+      root.setProperty('--kb', keyboard + 'px');
+      root.setProperty('--vvh', (zoomed ? innerHeight : Math.round(vv.height)) + 'px');
+    };
+    vv.addEventListener('resize', fit);
+    vv.addEventListener('scroll', fit);
+    fit();
+  })();
+</script>
 </head>
 <body>
 <div id="root">
