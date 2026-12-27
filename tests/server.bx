@@ -463,9 +463,9 @@ function door_get(port: Int, path: String, host: String) -> String touches netwo
 // "unknown type `TlsServer`", which names the symptom and not the cause. app.bx says the same.
 pure function comet_build_advice(output: String) -> String allocates {
     if string_contains(output, "TlsServer") || string_contains(output, "tls_server_") {
-        return "comet needs Burxt 1.8.3 or later; 1.8.0 is the first release whose std/tls.bx ships"
+        return "comet needs Burxt 1.9.0 or later; 1.8.0 is the first release whose std/tls.bx ships"
             + " `tls_server_context`, and this compiler's library does not have it. Install Burxt"
-            + " 1.8.3 (deploy/README.md, step 3), or point BURXT_LIB at a 1.8.3 library.";
+            + " 1.9.0 (deploy/README.md, step 3), or point BURXT_LIB at a 1.9.0 library.";
     }
     if string_contains(output, "lssl") || string_contains(output, "lcrypto")
         || string_contains(output, "undefined reference to `SSL_") {
@@ -564,6 +564,28 @@ if up {
             && size_ok && substring(wasm.body, 1, 3) == "asm",
             "a .wasm is served as application/wasm, byte for byte",
             to_string(wasm.status) + " " + header_of(wasm, "content-type") + " " + to_string(len(wasm.body)));
+    }
+    // The page opens its interface from the Black Hole file with the decoder beside it
+    // (blackhole/build.bx). Both go out byte for byte: the .bh is already packed, so it is not
+    // gzipped again, and the decoder is a .wasm like any other.
+    if file_is_file("web/playground.wasm.bh") && file_is_file("web/blackhole.wasm") {
+        let bh: Reply = get(port, "/playground.wasm.bh");
+        let dec: Reply = get(port, "/blackhole.wasm");
+        let mutable sizes_ok: Bool = false;
+        match file_size("web/playground.wasm.bh") {
+            Some(n) => {
+                match file_size("web/blackhole.wasm") {
+                    Some(m) => { sizes_ok = n == len(bh.body) && m == len(dec.body) && m < 65536; }
+                    None => { }
+                }
+            }
+            None => { }
+        }
+        let xbh: Int = check(tally, bh.status == 200 && dec.status == 200 && sizes_ok
+            && substring(bh.body, 0, 4) == "BKHL" && header_of(dec, "content-type") == "application/wasm",
+            "the Black Hole page file and its decoder (under 64 KB) are served byte for byte",
+            to_string(bh.status) + " " + to_string(len(bh.body)) + " / " + to_string(dec.status) + " "
+                + header_of(dec, "content-type") + " " + to_string(len(dec.body)));
     }
     // A browser that accepts gzip gets the module compressed (by comet's own DEFLATE, at start-up),
     // and the bytes inflate back to exactly the module. Asked as a browser asks, `gzip, br`.

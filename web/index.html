@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- not-burxt: platform — the page a browser opens. It holds the stylesheet and star's own mount call, nothing of comet's: the interface is the star component in playground.wasm, and app.js and reconcile.js are star-burxt's published driver, unmodified. -->
+<!-- not-burxt: platform — the page a browser opens. It holds the stylesheet, the call that opens the Black Hole-packed interface, and star's own mount call, nothing of comet's: the interface is the star component in playground.wasm, and app.js and reconcile.js are star-burxt's published driver, unmodified. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -22,9 +22,22 @@
 <script type="module">
   import { mount } from './app.js';
   import { reconcile } from './reconcile.js';
+  import { openBlackHole } from './blackhole.js';
+
+  // The interface arrives packed by Black Hole (blackhole/build.bx): 162 KB instead of 315 KB of
+  // gzip, opened here by a 62 KB decoder written in Burxt. If anything about that fails — an old
+  // browser, a refused file — the page loads the gzip copy instead, so a visitor never sees why.
+  let wasm;
+  try {
+    wasm = await openBlackHole(new URL('./blackhole.wasm', import.meta.url),
+                               new URL('./playground.wasm.bh', import.meta.url));
+  } catch (why) {
+    console.warn('Black Hole could not open the page, so it loads the gzip copy:', why.message);
+    wasm = new URL('./playground.wasm', import.meta.url);
+  }
 
   await mount({
-    wasm: new URL('./playground.wasm', import.meta.url),
+    wasm,
     root: document.getElementById('root'),
     component: 'playground',
     reconcile,

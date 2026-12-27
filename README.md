@@ -42,7 +42,7 @@ calls a model, so it costs the host nothing per visitor.
 
 ## Run it on your machine
 
-You need Burxt 1.8.3 or later (`burxt --version`), a C compiler, OpenSSL's development files, and
+You need Burxt 1.9.0 or later (`burxt --version`), a C compiler, OpenSSL's development files, and
 Docker for the Run button.
 
 ```sh
@@ -57,7 +57,7 @@ Checking works without Docker; only Run needs it. Press Enter to stop.
 ## Host it
 
 [`deploy/README.md`](deploy/README.md) takes a fresh Ubuntu 24.04 server to a public HTTPS comet,
-step by step: DNS, Burxt 1.8.3, a `comet` user, the sandbox images, a Let's Encrypt certificate
+step by step: DNS, Burxt 1.9.0, a `comet` user, the sandbox images, a Let's Encrypt certificate
 through certbot, a systemd unit, and the firewall. comet serves HTTPS itself (no nginx or Caddy) and
 picks up a renewed certificate without a restart.
 
@@ -104,6 +104,34 @@ mkdir -p /tmp/page/build && cp -r ui /tmp/page/ui && cp -r ui /tmp/page/build/ui
 (cd /tmp/page && PATH="/tmp/star/bin:$PATH" star-build Playground.sbmx playground build)
 cp /tmp/page/build/playground.wasm web/playground.wasm
 ```
+
+After rebuilding it, repack it — `web/playground.wasm.bh` and its decoder `web/blackhole.wasm`
+come from it, and CI refuses a stale copy of either:
+
+```sh
+burxt build blackhole/build.bx -o /tmp/bh-build && /tmp/bh-build
+```
+
+### How the page loads
+
+The interface arrives packed by **Black Hole**, Burxt's own compressor (`std/blackhole.bx`), and is
+opened in the browser by a 62 KB decoder that Burxt compiled to WebAssembly (`blackhole/open.bx`,
+driven by `web/blackhole.js`). On the wire that is 183 KB — the 162 KB page, the decoder gzipped to
+18 KB, and 3 KB of script — against 315 KB for the gzipped module. If the decoder cannot open the
+file, the page loads the gzipped module instead and says why in the console.
+
+First load in Chromium, median of three, measured 2026-12-27 (ms):
+
+| network | gzip module | Black Hole |
+|---|---|---|
+| unthrottled (localhost) | 226 | 285 |
+| 20 Mbps, 40 ms | 490 | 468 |
+| 9 Mbps, 60 ms | 811 | 656 |
+| 1.6 Mbps, 150 ms | 3,780 | 2,585 |
+| 0.5 Mbps, 400 ms | 11,756 | 7,661 |
+
+On a fast connection it costs the time to open the file, about 40 ms, and on a slow one it saves a
+third of the wait.
 
 ## Tests
 

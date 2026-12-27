@@ -473,6 +473,12 @@ let mutable tally: Tally = Tally { ran: 0, broken: 0, skipped: 0 };
 let mounted: Bool = until(cdp, "!!document.querySelector('.ed') && !!document.querySelector('.seg-btn.on')", 15000);
 let c1: Int = check(tally, mounted, "the playground mounts in Chrome",
     "no editor appeared — the page did not mount, and every check below is the same defect");
+// The interface came through Black Hole: the packed file and its decoder were fetched, the gzip
+// copy was not, and the page did not fall back (it warns when it does).
+let via_bh: String = look(cdp, "(() => \{ const n = performance.getEntriesByType('resource').map(e => new URL(e.name).pathname); return [n.includes('/playground.wasm.bh'), n.includes('/blackhole.wasm'), n.includes('/playground.wasm')].join(','); \})()");
+let c1b: Int = check(tally, via_bh == "true,true,false",
+    "the interface opens from playground.wasm.bh through the Black Hole decoder, not the gzip copy",
+    "fetched .bh, decoder, gzip copy: " + via_bh);
 // A first visit opens on the samples. Escape closes them — a key, not a click on the backdrop.
 let w1: Bool = until(cdp, "!!document.querySelector('.sheet.samples')", 3000);
 let k1: Int = key(cdp, "Escape", "Escape", 27, "", 0, "");
@@ -856,8 +862,8 @@ if tally.broken > 0 {
     print(to_string(tally.broken) + " of " + to_string(tally.ran) + " things wrong in the browser");
     exit(1);
 }
-if tally.ran + tally.skipped != 26 {
-    print("only " + to_string(tally.ran + tally.skipped) + " of 26 checks ran");
+if tally.ran + tally.skipped != 27 {
+    print(to_string(tally.ran + tally.skipped) + " checks ran where 27 were expected: one was added or lost without this count changing");
     exit(1);
 }
 if tally.skipped > 0 {
@@ -869,4 +875,4 @@ if tally.skipped > 0 {
         + " skipped because Docker does not answer here");
     exit(0);
 }
-print("26 checks in a real Chrome, by real clicks and keys: the playground works");
+print("27 checks in a real Chrome, by real clicks and keys: the playground works");

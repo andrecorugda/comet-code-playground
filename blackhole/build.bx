@@ -1,0 +1,115 @@
+// Builds the two files the page opens itself with: `web/blackhole.wasm`, the Black Hole decoder
+// (`blackhole/open.bx` compiled to wasm32), and `web/playground.wasm.bh`, the page packed by it.
+//
+//     burxt build blackhole/build.bx -o /tmp/bh-build && /tmp/bh-build            # write both
+//     burxt build blackhole/build.bx -o /tmp/bh-build && /tmp/bh-build --check    # refuse if either is not what the sources build to
+//
+// Run it after rebuilding `web/playground.wasm`, and after moving to a new Burxt. Both outputs are
+// deterministic: the packer has no clock and no randomness, and the decoder is linked with the same
+// `rust-lld` star-build uses (the first under ~/.rustup, which CI pins to Rust 1.97.1).
+//
+// **Fast, not dense.** Measured 2026-12-27 in Chromium with the network throttled, median of three
+// first loads (gzip page / fast / dense, ms): unthrottled 226 / 285 / 335; 20 Mbps 490 / 468 / 478;
+// 9 Mbps 811 / 656 / 684; 1.6 Mbps 3,780 / 2,585 / 2,536; 0.5 Mbps 11,756 / 7,661 / 7,577. Dense
+// is 4.5 KB smaller but takes 60 ms longer to open, which only pays below about 1 Mbps.
+use "std/blackhole.bx";
+use "std/files.bx";
+use "std/os.bx";
+use "std/string.bx";
+
+const PAGE: String = "web/playground.wasm";
+const PACKED: String = "web/playground.wasm.bh";
+const DECODER: String = "web/blackhole.wasm";
+
+function linker() -> String touches commands, files, input {
+    let found: String = string_trim(os_capture(
+        "ls " + os_env_or("HOME", "~") + "/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld 2>/dev/null | head -1"));
+    if len(found) > 0 { return found; }
+    return "wasm-ld";
+}
+
+function same(a: [Int], b: [Int]) -> Bool {
+    if len(a) != len(b) { return false; }
+    let mutable i: Int = 0;
+    while i < len(a) {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+let checking: Bool = os_arg_count() > 1 && os_arg(1) == "--check";
+let scratch: String = string_trim(os_capture("mktemp -d"));
+let object: String = scratch + "/open.o";
+let module: String = scratch + "/blackhole.wasm";
+if os_run("burxt build blackhole/open.bx --target wasm32-unknown-unknown -o " + object + " > " + scratch + "/build.log 2>&1") != 0 {
+    print_error("blackhole/open.bx did not compile to wasm32:");
+    match file_read_maybe(scratch + "/build.log") {
+        None => { }
+        Some(log) => { print_error(string_trim(log)); }
+    }
+    exit(1);
+}
+let linked: Int = os_run(linker() + " -flavor wasm --no-entry --allow-undefined --gc-sections"
+    + " --export=bx.bh_open --export=burxt.alloc --export=memory"
+    + " -z stack-size=1048576 --initial-memory=4194304 --max-memory=1073741824 "
+    + object + " -o " + module);
+if linked != 0 {
+    print_error("the decoder did not link");
+    exit(1);
+}
+let mutable stale: Int = 0;
+match file_read_bytes(module) {
+    None => { print_error("the linker wrote nothing"); exit(1); }
+    Some(built) => {
+        if len(built) >= 65536 {
+            print_error("the decoder is " + to_string(len(built)) + " bytes; Black Hole's limit is 65,536");
+            exit(1);
+        }
+        if checking {
+            match file_read_bytes(DECODER) {
+                None => { print_error(DECODER + " is missing"); stale += 1; }
+                Some(committed) => {
+                    if !same(built, committed) {
+                        print_error(DECODER + " is stale: run `burxt build blackhole/build.bx -o /tmp/bh-build && /tmp/bh-build` and commit it");
+                        stale += 1;
+                    }
+                }
+            }
+        } else {
+            let w: Int = write_bytes(DECODER, built);
+        }
+        print(DECODER + ": " + to_string(len(built)) + " bytes");
+    }
+}
+let wiped: Int = os_run("rm -rf " + scratch);
+match file_read_bytes(PAGE) {
+    None => { print_error(PAGE + " is missing; build the page first"); exit(1); }
+    Some(page) => {
+        let packed: [Int] = blackhole_pack(page, BH_FAST);
+        match blackhole_unpack(packed, 1024 * 1024 * 1024) {
+            Error(why) => { print_error("the packed page does not open: " + why); exit(1); }
+            Ok(back) => {
+                if !same(back, page) {
+                    print_error("the packed page opens to different bytes");
+                    exit(1);
+                }
+            }
+        }
+        if checking {
+            match file_read_bytes(PACKED) {
+                None => { print_error(PACKED + " is missing"); stale += 1; }
+                Some(committed) => {
+                    if !same(packed, committed) {
+                        print_error(PACKED + " is stale: run `burxt build blackhole/build.bx -o /tmp/bh-build && /tmp/bh-build` and commit it");
+                        stale += 1;
+                    }
+                }
+            }
+        } else {
+            let w: Int = write_bytes(PACKED, packed);
+        }
+        print(PACKED + ": " + to_string(len(page)) + " bytes packed to " + to_string(len(packed)));
+    }
+}
+if stale > 0 { exit(1); }

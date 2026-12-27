@@ -1,0 +1,29 @@
+// The Black Hole decoder, as the page runs it: `std/blackhole.bx` behind the four host functions a
+// browser can give a wasm module. `blackhole/build.bx` compiles it to `web/blackhole.wasm`, and
+// `web/blackhole.js` is the page's side of the door.
+//
+// Everything that decides anything happens in `blackhole_unpack`: the recipe check, the limits, the
+// range coder, the copies, the CRC. The page only puts the packed bytes where this can read them
+// and gives it room for what they open to — both allocated by this module's own allocator.
+use "std/blackhole.bx";
+
+external function bh_input() -> CPointer touches input;
+external function bh_input_size() -> Int touches input;
+external function bh_output() -> CPointer touches input;
+external function bh_refused(why: String) -> Int touches input;
+
+// Opens the file the page put at `bh_input()`: 0 when it wrote every byte to `bh_output()`, 1 when
+// it refused, having said why through `bh_refused`.
+function bh_open(memory_limit: Int) -> Int touches input {
+    let file: [Int] = c_bytes_at(bh_input(), bh_input_size());
+    match blackhole_unpack(file, memory_limit) {
+        Error(why) => {
+            let _r: Int = bh_refused(why);
+            return 1;
+        }
+        Ok(bytes) => {
+            let _w: Int = c_bytes_to(bh_output(), bytes);
+            return 0;
+        }
+    }
+}
