@@ -11,6 +11,8 @@ class Mine {
     name: String,
     source: String,
     values: String,
+    // The project's other files, when the sample is more than one file.
+    files: [PFile],
 }
 
 pure function mine_json(list: [Mine]) -> Json allocates {
@@ -22,6 +24,7 @@ pure function mine_json(list: [Mine]) -> Json allocates {
         let c: Int = push(f, json_field("name", json_text(s.name)));
         let d: Int = push(f, json_field("source", json_text(s.source)));
         let e: Int = push(f, json_field("values", json_text(s.values)));
+        if len(s.files) > 0 { let g: Int = push(f, json_field("files", pfiles_json(s.files))); }
         let r: Int = push(rows, json_object(f));
     }
     return json_list(rows);
@@ -34,7 +37,7 @@ pure function mine_in(v: Json, name: String) -> [Mine] allocates {
         let id: String = jtext(r, "id");
         if len(id) > 0 {
             let a: Int = push(out, Mine { id: id, lang: jtext(r, "lang"), name: jtext(r, "name"),
-                source: jtext(r, "source"), values: jtext(r, "values") });
+                source: jtext(r, "source"), values: jtext(r, "values"), files: pfiles_in(r, "files") });
         }
     }
     return out;
@@ -61,7 +64,7 @@ pure function mine_renamed(list: [Mine], id: String, name: String) -> [Mine] all
     let mutable out: [Mine] = [];
     for s in list {
         if s.id == id {
-            let a: Int = push(out, Mine { id: s.id, lang: s.lang, name: name, source: s.source, values: s.values });
+            let a: Int = push(out, Mine { id: s.id, lang: s.lang, name: name, source: s.source, values: s.values, files: s.files });
         } else {
             let b: Int = push(out, s);
         }

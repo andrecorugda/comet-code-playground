@@ -1,0 +1,10 @@
+// The model: an account and the rules every account keeps. No storage, no printing:
+// one reason to change (Single responsibility).
+class Account { id: String, owner: String, balance: Decimal<2> }
+
+function opened(id: String, owner: String, deposit: Decimal<2>) -> Account
+    requires len(id) > 0
+    requires deposit >= 0.00
+{
+    return Account { id: id, owner: owner, balance: deposit };
+}

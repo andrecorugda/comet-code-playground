@@ -1287,6 +1287,45 @@ if up {
         clip(stateless_body));
 
     print("");
+    print("projects: a program in several files and folders");
+    // `files` beside `source`: the main file imports the others from their folders, as a layered
+    // program does. Imports are judged as paths before the compiler sees them.
+    let pj_files: String = ",\"files\":[\{\"path\":\"domain/money.bx\",\"text\":"
+        + json_string("use \"../util/text.bx\";\nclass Money \{ cents: Int \}\npure function shown(m: Money) -> String \{ return with_unit(to_string(m.cents)); \}\n")
+        + "\},\{\"path\":\"util/text.bx\",\"text\":"
+        + json_string("pure function with_unit(s: String) -> String \{ return s + \" cents\"; \}\n") + "\}]";
+    let pj_main: String = "use \"domain/money.bx\";\nprint(shown(Money \{ cents: 250 \}));\n";
+    let pj_check: Reply = post(port, "/api/check", check_body("burxt", pj_main, pj_files), "10.9.0.1");
+    let pj1: Int = check(tally, pj_check.status == 200 && truth_of(field_of(parsed(pj_check.body), "ok")),
+        "a program in three files across two folders checks clean", clip(pj_check.body));
+    let pj_bad_files: String = string_replace(pj_files, "return s + \\\" cents\\\";", "return 5;");
+    let pj_bad: Reply = post(port, "/api/check", check_body("burxt", pj_main, pj_bad_files), "10.9.0.1");
+    let pj2: Int = check(tally, text_of(field_of(first_diag(pj_bad.body), "file")) == "util/text.bx"
+        && int_of(field_of(first_diag(pj_bad.body), "line"), 0) == 1,
+        "an error in another file is reported on that file and line", clip(pj_bad.body));
+    let pj_escape: String = ",\"files\":[\{\"path\":\"domain/x.bx\",\"text\":"
+        + json_string("use \"../../" + canary_path + "\";\n") + "\}]";
+    let pj_esc: Reply = post(port, "/api/check", check_body("burxt", "use \"domain/x.bx\";\nprint(1);\n", pj_escape), "10.9.0.1");
+    let pj3: Int = check(tally, contains(pj_esc.body, "is neither, so it was not read")
+        && !contains(pj_esc.body, "CANARY") && text_of(field_of(first_diag(pj_esc.body), "file")) == "domain/x.bx",
+        "a file's import that climbs out of the project is refused, never read", clip(pj_esc.body));
+    let pj_name: Reply = post(port, "/api/check", check_body("burxt", "print(1);\n",
+        ",\"files\":[\{\"path\":\"../up.bx\",\"text\":\"\"\}]"), "10.9.0.1");
+    let pj_main_name: Reply = post(port, "/api/check", check_body("burxt", "print(1);\n",
+        ",\"files\":[\{\"path\":\"main.bx\",\"text\":\"\"\}]"), "10.9.0.1");
+    let pj4: Int = check(tally, pj_name.status == 400 && contains(pj_name.body, "is not a file name comet keeps")
+        && pj_main_name.status == 400 && contains(pj_main_name.body, "is the main file"),
+        "a file named outside the project, or taking the main file's name, is refused", clip(pj_name.body));
+    if can_run {
+        let pj_run: Reply = post(port, "/api/run", check_body("burxt", pj_main, pj_files), "10.9.0.2");
+        let pj_ran: String = await_run(port, run_id_of(pj_run.body), 60);
+        let pj5: Int = check(tally, text_of(field_of(parsed(pj_ran), "stdout")) == "250 cents\n",
+            "the program in three files runs in the sandbox and prints what its files compute", clip(pj_ran));
+    } else {
+        let s_pj5: Int = skip(tally, "a program in three files run in the sandbox", "docker is not running or burxt is not provisioned");
+    }
+
+    print("");
     print("workers");
     let before: Int = workers_rss_kb(master);
     let mutable k: Int = 0;

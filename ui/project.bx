@@ -1,0 +1,107 @@
+use "std/string.bx";
+use "./wire.bx";
+
+// Moving files without breaking the program: when a file or a folder is renamed, every `use` line
+// that named it is rewritten, and so are the moved files' own imports, which are relative to the
+// folder they have just left. What an editor's "update imports on rename" does, written as pure
+// functions over the project's text so the page can call them in `update`.
+
+// The folder a path is in, with its trailing `/`: `domain/account.bx` -> `domain/`, `main.bx` -> ``.
+pure function folder_part(path: String) -> String allocates {
+    let cut: Int = string_rfind(path, "/");
+    if cut < 0 { return ""; }
+    return substring(path, 0, cut + 1);
+}
+
+// `relative` read from `folder`, as one path from the project's root, or `""` when it climbs out of
+// the project. `.` and `..` are resolved; the result never starts with `./`.
+pure function resolved(folder: String, relative: String) -> String allocates {
+    let parts: [String] = string_split(folder + relative, "/");
+    let mutable kept: [String] = [];
+    for p in parts {
+        if p == "" || p == "." {
+        } else if p == ".." {
+            if len(kept) == 0 { return ""; }
+            kept = array_without_last(kept);
+        } else {
+            let a: Int = push(kept, p);
+        }
+    }
+    return string_join(kept, "/");
+}
+
+pure function array_without_last(items: [String]) -> [String] allocates {
+    let mutable out: [String] = [];
+    let mutable i: Int = 0;
+    while i + 1 < len(items) {
+        let a: Int = push(out, items[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// The path to `target` (from the root) as written in a file in `folder`: `../ports/store.bx`.
+pure function relative_to(folder: String, target: String) -> String allocates {
+    let from: [String] = string_split(folder, "/");
+    let to: [String] = string_split(target, "/");
+    // `string_split("domain/", "/")` ends with an empty part: the folder's segments are the others.
+    let mutable f: [String] = [];
+    for p in from { if len(p) > 0 { let a: Int = push(f, p); } }
+    let mutable common: Int = 0;
+    while common < len(f) && common < len(to) - 1 && f[common] == to[common] { common += 1; }
+    let mutable out: String = "";
+    let mutable up: Int = common;
+    while up < len(f) { out = out + "../"; up += 1; }
+    let mutable i: Int = common;
+    while i < len(to) {
+        out = out + to[i];
+        if i + 1 < len(to) { out = out + "/"; }
+        i += 1;
+    }
+    return out;
+}
+
+// Where a path went: its new name if it is one of `olds`, else itself.
+pure function moved_to(path: String, olds: [String], news: [String]) -> String {
+    let mutable i: Int = 0;
+    while i < len(olds) {
+        if olds[i] == path { return news[i]; }
+        i += 1;
+    }
+    return path;
+}
+
+// One file's text with its `use` lines rewritten: each project import is read from `was_in`, the
+// folder the file used to be in, followed through the renames, and written again from `now_in`.
+// The standard library and anything that does not resolve are left exactly as they were, so a line
+// the visitor is still typing is never touched.
+pure function imports_moved(text: String, was_in: String, now_in: String, olds: [String], news: [String])
+        -> String allocates {
+    let lines: [String] = string_split(text, "\n");
+    let mutable out: [String] = [];
+    for line in lines {
+        let a: Int = push(out, import_moved(line, was_in, now_in, olds, news));
+    }
+    return string_join(out, "\n");
+}
+
+pure function import_moved(line: String, was_in: String, now_in: String, olds: [String], news: [String])
+        -> String allocates {
+    let open: Int = string_find(line, "use \"");
+    if open < 0 || len(string_trim(substring(line, 0, open))) > 0 { return line; }
+    let start: Int = open + 5;
+    let rest: String = substring(line, start, len(line) - start);
+    let close: Int = string_find(rest, "\"");
+    if close <= 0 { return line; }
+    let path: String = substring(rest, 0, close);
+    if string_starts_with(path, "std/") { return line; }
+    let target: String = resolved(was_in, path);
+    if len(target) == 0 { return line; }
+    let now: String = moved_to(target, olds, news);
+    if now == target && was_in == now_in { return line; }
+    let mutable written: String = relative_to(now_in, now);
+    // A star component writes its imports `./logic/cart.bx`; keep that spelling where it was used.
+    if string_starts_with(path, "./") && !string_starts_with(written, "../") { written = "./" + written; }
+    if written == path { return line; }
+    return substring(line, 0, start) + written + substring(rest, close, len(rest) - close);
+}

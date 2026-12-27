@@ -1,0 +1,23 @@
+use "../ports/store.bx";
+
+// One way to keep accounts: in memory. A database store would be another class
+// implementing the same interface, and no service would change (Open/closed).
+class MemoryStore { accounts: [Account] }
+
+implement AccountStore for MemoryStore {
+    function (self) find(id: String) -> Option<Account> {
+        for a in self.accounts {
+            if a.id == id { return Option.Some(a); }
+        }
+        return Option.None;
+    }
+    function (mutable self) save(account: Account) -> Int {
+        let mutable kept: [Account] = [];
+        for a in self.accounts {
+            if a.id != account.id { let k: Int = push(kept, a); }
+        }
+        let added: Int = push(kept, account);
+        self.accounts = kept;
+        return len(kept);
+    }
+}

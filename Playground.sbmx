@@ -8,6 +8,8 @@ use "./ui/samples.bx";
 use "./ui/mine.bx";
 use "./ui/assets.bx";
 use "./ui/share.bx";
+use "./ui/project.bx";
+use "std/encoding.bx";
 
 // comet's interface: one star component, and nothing else.
 //
@@ -25,6 +27,22 @@ class Model {
     src_burxt: String,
     src_bmx: String,
     src_star: String,
+    // A project's other files, per language: `src_*` is always the main file. BMX has none.
+    files_burxt: [PFile],
+    files_star: [PFile],
+    // The file in the editor: `""` is the main file, otherwise one of the files' paths.
+    open_file: String,
+    // Naming a file: `"new"` or `"rename"` while the name field is open, else `""`.
+    filing: String,
+    file_draft: String,
+    // A folder being renamed: its path with the trailing `/`.
+    file_from: String,
+    // The right-click menu: the row it was opened on (`main`, `f:<path>`, `d:<folder>/`, `tree` for
+    // the empty part of the list), `""` when closed, and where the pointer was, `x,y`.
+    menu: String,
+    menu_at: String,
+    // What the last delete removed, so it can be undone, as Finder can; `[]` when there is nothing.
+    trash: [PFile],
     bindings: String,
     ws: String,
     // Every edit bumps `rev`. A check is sent 250 ms after the LAST edit: the debounce is a timer whose
@@ -145,6 +163,18 @@ enum Msg {
     Chosen(String),
     RemoveAsset(String),
     Copy(String),
+    OpenFile(String),
+    FileNew,
+    FileRename,
+    FileDraft(String),
+    FileSave,
+    FileCancel,
+    FileDelete,
+    Menu(String),
+    MenuClose,
+    MenuDo(String),
+    Undelete,
+    Imported(String),
 }
 
 // ---- tags ----------------------------------------------------------------------------------------
@@ -197,6 +227,317 @@ pure function with_source(m: Model, lang: String, text: String) -> Model {
     else { n.src_burxt = text; }
     return n;
 }
+
+// ---- a project's files ---------------------------------------------------------------------------
+
+pure function files_of(m: Model) -> [PFile] allocates {
+    if m.lang == "star" { return m.files_star; }
+    if m.lang == "burxt" { return m.files_burxt; }
+    let none: [PFile] = [];
+    return none;
+}
+
+pure function with_files(m: Model, lang: String, files: [PFile]) -> Model {
+    let mutable n: Model = m;
+    if lang == "star" { n.files_star = files; }
+    else if lang == "burxt" { n.files_burxt = files; }
+    return n;
+}
+
+pure function file_at(files: [PFile], path: String) -> Int {
+    let mutable i: Int = 0;
+    while i < len(files) {
+        if files[i].path == path { return i; }
+        i += 1;
+    }
+    return 0 - 1;
+}
+
+// The text of one file of the project, `""` naming the main file.
+pure function text_in(m: Model, path: String) -> String allocates {
+    if len(path) == 0 { return source_of(m); }
+    let files: [PFile] = files_of(m);
+    let at: Int = file_at(files, path);
+    if at < 0 { return source_of(m); }
+    return files[at].text;
+}
+
+// What the editor shows and edits: the open file.
+pure function editing_of(m: Model) -> String allocates {
+    return text_in(m, m.open_file);
+}
+
+pure function with_editing(m: Model, text: String) -> Model allocates {
+    let files: [PFile] = files_of(m);
+    let at: Int = file_at(files, m.open_file);
+    if len(m.open_file) == 0 || at < 0 { return with_source(m, m.lang, text); }
+    let mutable out: [PFile] = [];
+    let mutable i: Int = 0;
+    while i < len(files) {
+        if i == at { let a: Int = push(out, PFile { path: files[i].path, text: text }); }
+        else { let b: Int = push(out, files[i]); }
+        i += 1;
+    }
+    return with_files(m, m.lang, out);
+}
+
+// The problems in the open file: the editor marks only those.
+pure function diags_here(m: Model) -> [Diag] allocates {
+    let mutable out: [Diag] = [];
+    for d in m.diags { if d.file == m.open_file { let a: Int = push(out, d); } }
+    return out;
+}
+
+// Why `path` cannot be a new name for a file, or `""`. The server judges the same rules; asking here
+// first means the visitor reads the reason as they type rather than after a round trip.
+pure function file_why(m: Model, path: String, was: String) -> String allocates {
+    let rule: String = "Name a file with folders and letters, digits, _, - and ., ending .bx — domain/account.bx.";
+    if len(path) == 0 { return "Give the file a name — domain/account.bx."; }
+    if !string_ends_with(path, ".bx") || len(path) > 200 { return rule; }
+    let parts: [String] = string_split(path, "/");
+    if len(parts) > 4 { return "At most three folders deep: a/b/c/file.bx."; }
+    for part in parts {
+        if len(part) == 0 || byte_at(part, 0) == 46 || len(part) > 64 { return rule; }
+        let mutable i: Int = 0;
+        while i < len(part) {
+            let b: Int = byte_at(part, i);
+            let ok: Bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || b == 95 || b == 45 || b == 46;
+            if !ok { return rule; }
+            i += 1;
+        }
+    }
+    if path == "main.bx" { return "main.bx is the main file; give this one another name."; }
+    if path != was && file_at(files_of(m), path) >= 0 { return path + " already exists."; }
+    if len(was) == 0 && len(files_of(m)) >= 32 { return "A project holds at most 32 files besides the main one."; }
+    return "";
+}
+
+class TreeRow { key: String, label: String, path: String, cls: String, pad: String, icon: String, title: String, href: String }
+
+// The project as a tree: the main file first, then every file under its folders, folders named once.
+pure function tree_rows(m: Model) -> [TreeRow] allocates {
+    let mutable out: [TreeRow] = [];
+    let a: Int = push(out, TreeRow { key: "main", label: file_name(m.lang), path: "",
+        cls: tree_cls(m, ""), pad: "padding-left: 12px", icon: "i i-file", title: file_name(m.lang) + ", the main file", href: "#open=main" });
+    let files: [PFile] = files_of(m);
+    // Sorted by path, so a folder's files sit together. At most 32: a selection sort is plenty.
+    let mutable taken: [Bool] = [];
+    for f in files { let t: Int = push(taken, false); }
+    let mutable shown: [String] = [];
+    let mutable k: Int = 0;
+    while k < len(files) {
+        let mutable best: Int = 0 - 1;
+        let mutable i: Int = 0;
+        while i < len(files) {
+            if !taken[i] && (best < 0 || string_compare(files[i].path, files[best].path) < 0) { best = i; }
+            i += 1;
+        }
+        taken[best] = true;
+        let path: String = files[best].path;
+        let parts: [String] = string_split(path, "/");
+        let mutable prefix: String = "";
+        let mutable d: Int = 0;
+        while d < len(parts) - 1 {
+            prefix = prefix + parts[d] + "/";
+            let mutable seen: Bool = false;
+            for x in shown { if x == prefix { seen = true; } }
+            if !seen {
+                let s1: Int = push(shown, prefix);
+                let r: Int = push(out, TreeRow { key: "d:" + prefix, label: parts[d], path: "",
+                    cls: "trow folder", pad: "padding-left: " + to_string(12 + d * 14) + "px",
+                    icon: "i i-folder", title: prefix, href: "#open=" + "d:" + prefix });
+            }
+            d += 1;
+        }
+        let f2: Int = push(out, TreeRow { key: "f:" + path, label: parts[len(parts) - 1], path: path,
+            cls: tree_cls(m, path), pad: "padding-left: " + to_string(12 + (len(parts) - 1) * 14) + "px",
+            icon: "i i-file", title: path, href: "#open=" + "f:" + path });
+        k += 1;
+    }
+    return out;
+}
+
+pure function tree_cls(m: Model, path: String) -> String allocates {
+    let mutable c: String = "trow file";
+    if m.open_file == path { c = c + " on"; }
+    let mutable errs: Int = 0;
+    for d in m.diags { if d.file == path && d.sev == "error" { errs += 1; } }
+    if errs > 0 { c = c + " bad"; }
+    return c;
+}
+
+pure function file_draft_note(m: Model) -> String allocates {
+    if len(m.filing) == 0 { return ""; }
+    if m.filing == "folder" {
+        let name: String = string_trim(m.file_draft);
+        if len(name) == 0 { return ""; }
+        return file_why(m, folder_file(name), "");
+    }
+    if m.filing == "renamefolder" {
+        let name: String = string_trim(m.file_draft);
+        if len(name) == 0 { return ""; }
+        return file_why(m, name + "/x.bx", "");
+    }
+    let mutable was: String = "";
+    if m.filing == "rename" { was = m.open_file; }
+    return file_why(m, string_trim(m.file_draft), was);
+}
+
+pure function tree_hint() -> String {
+    return "One file is enough to start. Add files in folders, then import one: use \"domain/x.bx\";";
+}
+
+// How many files are under a folder (`domain/`).
+pure function under(m: Model, folder: String) -> Int {
+    let mutable n: Int = 0;
+    let files: [PFile] = files_of(m);
+    for f in files { if string_starts_with(f.path, folder) { n += 1; } }
+    return n;
+}
+
+pure function menu_kind(m: Model) -> String allocates {
+    if string_starts_with(m.menu, "f:") { return "file"; }
+    if string_starts_with(m.menu, "d:") { return "folder"; }
+    if len(m.menu) > 0 { return "main"; }
+    return "";
+}
+
+pure function menu_target(m: Model) -> String allocates {
+    if len(m.menu) > 2 && (string_starts_with(m.menu, "f:") || string_starts_with(m.menu, "d:")) {
+        return substring(m.menu, 2, len(m.menu) - 2);
+    }
+    return "";
+}
+
+// The menu sits at the pointer, kept inside the window by CSS `min`.
+pure function menu_style(m: Model) -> String allocates {
+    let parts: [String] = string_split(m.menu_at, ",");
+    let mutable x: Int = 0;
+    let mutable y: Int = 0;
+    if len(parts) == 2 { x = string_to_int(parts[0], 0); y = string_to_int(parts[1], 0); }
+    return "left: min(" + to_string(x) + "px, calc(100vw - 236px)); top: min(" + to_string(y) + "px, calc(100vh - 220px))";
+}
+
+pure function menu_title(m: Model) -> String allocates {
+    let k: String = menu_kind(m);
+    if k == "file" || k == "folder" { return menu_target(m); }
+    return "Project";
+}
+
+pure function delete_folder_label(m: Model) -> String allocates {
+    let n: Int = under(m, menu_target(m));
+    if n == 1 { return "Delete Folder (1 file)"; }
+    return "Delete Folder (" + to_string(n) + " files)";
+}
+
+pure function file_placeholder(m: Model) -> String {
+    if m.filing == "folder" { return "folder name, e.g. services"; }
+    if m.filing == "renamefolder" { return "new folder path"; }
+    return "domain/account.bx";
+}
+
+// The project with `olds` renamed to `news`, and every import that named one of them rewritten, in
+// the other files, in the moved files themselves, and in the main file.
+pure function moved_project(m: Model, olds: [String], news: [String]) -> Model allocates {
+    let files: [PFile] = files_of(m);
+    let mutable out: [PFile] = [];
+    for f in files {
+        let to: String = moved_to(f.path, olds, news);
+        let a: Int = push(out, PFile { path: to, text: imports_moved(f.text, folder_part(f.path), folder_part(to), olds, news) });
+    }
+    let main: String = source_of(m);
+    let n: Model = with_files(m, m.lang, out);
+    return with_source(n, m.lang, imports_moved(main, "", "", olds, news));
+}
+
+// How many files' text a move changed: the notice says so, because a rewrite nobody mentions is a
+// rewrite nobody checks.
+pure function texts_changed(before: Model, after: Model) -> Int allocates {
+    let mutable n: Int = 0;
+    if source_of(before) != source_of(after) { n += 1; }
+    let a: [PFile] = files_of(before);
+    let b: [PFile] = files_of(after);
+    let mutable i: Int = 0;
+    while i < len(a) && i < len(b) {
+        if a[i].text != b[i].text { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+pure function moved_note(n: Int) -> String allocates {
+    if n == 0 { return ""; }
+    if n == 1 { return " Updated the imports in 1 file."; }
+    return " Updated the imports in " + to_string(n) + " files.";
+}
+
+pure function undelete_label(m: Model) -> String allocates {
+    if len(m.trash) == 1 { return "Undo Delete of " + m.trash[0].path; }
+    return "Undo Delete (" + to_string(len(m.trash)) + " files)";
+}
+
+// ---- the Explorer's dialogs: glass sheets, as a Mac asks for a name ------------------------------
+
+// `filing` names the dialog: `new`, `folder`, `rename`, `renamefolder` ask for a name;
+// `deletefolder` asks to confirm; `add` takes files from the computer; `download` gives them back.
+pure function naming(m: Model) -> Bool {
+    return m.filing == "new" || m.filing == "folder" || m.filing == "rename" || m.filing == "renamefolder";
+}
+
+pure function dialog_title(m: Model) -> String allocates {
+    if m.filing == "new" { return "New File"; }
+    if m.filing == "folder" { return "New Folder"; }
+    if m.filing == "rename" { return "Rename “" + m.open_file + "”"; }
+    if m.filing == "renamefolder" { return "Rename “" + m.file_from + "”"; }
+    if m.filing == "deletefolder" { return "Delete “" + m.file_from + "”?"; }
+    if m.filing == "add" { return "Add Files from Your Computer"; }
+    if m.filing == "download" { return "Download"; }
+    return "";
+}
+
+pure function dialog_sub(m: Model) -> String allocates {
+    if m.filing == "new" { return "A path makes its folders: domain/account.bx puts account.bx in domain."; }
+    if m.filing == "folder" { return "The folder starts with one file named after it."; }
+    if m.filing == "rename" || m.filing == "renamefolder" { return "Every use line that names it is updated to match."; }
+    if m.filing == "deletefolder" {
+        let n: Int = under(m, m.file_from);
+        if n == 1 { return "The folder and the 1 file in it are removed. You can undo this."; }
+        return "The folder and the " + to_string(n) + " files in it are removed. You can undo this.";
+    }
+    if m.filing == "add" {
+        let mutable into: String = "the project's top folder";
+        if len(m.file_from) > 0 { into = m.file_from; }
+        return "Burxt files (.bx) are added to " + into + ". A file with the same name is replaced. You can also drop .bx files on the editor.";
+    }
+    if m.filing == "download" {
+        if m.file_from == "*" { return "The whole project as a zip, folders included, ready to build with burxt build main.bx."; }
+        return m.file_from + ", as it is now.";
+    }
+    return "";
+}
+
+pure function download_name(m: Model) -> String allocates {
+    if m.file_from == "*" { return "comet-" + m.lang + "-project.zip"; }
+    let parts: [String] = string_split(m.file_from, "/");
+    return parts[len(parts) - 1];
+}
+
+// The Download dialog posts the project to `/api/download`, and the browser saves the answer under
+// the name comet gives it. `what` is `*` for the whole project, or one file's path.
+pure function download_request(m: Model) -> String allocates {
+    return request_body(m.lang, source_of(m), files_of(m), m.bindings, m.ws);
+}
+
+pure function sheet_sub_samples(m: Model) -> String allocates {
+    return "The " + lang_label(m.lang) + " samples, from 1 up: each teaches one thing, and the last is a real small program. Switch the language at the top for the others.";
+}
+
+pure function sample_row_class(m: Model, title: String) -> String allocates {
+    return "trow file sample";
+}
+
+pure function has_tree(m: Model) -> Bool { return m.lang != "bmx"; }
 
 pure function base_of(m: Model) -> String {
     if m.lang == "bmx" { return m.base_bmx; }
@@ -336,14 +677,21 @@ pure function switched(m: Model, lang: String) -> Model allocates {
     n.pane = default_pane(lang);
     n.agent_note = "";
     n.opened = "";
+    n.open_file = "";
+    n.filing = "";
+    n.trash = [];
     return n;
 }
 
 // Code arriving from a sample, saved or built in: the language switches, the run is cleared.
-pure function opened_code(m: Model, lang: String, source: String, values: String, name: String) -> Model allocates {
+pure function opened_code(m: Model, lang: String, source: String, files: [PFile], values: String, name: String)
+        -> Model allocates {
     let mutable n: Model = switched(m, lang);
     if m.lang == lang { n = cleared_run(edited(m)); n.diags = []; n.agent_note = ""; }
     n = with_source(n, lang, source);
+    n = with_files(n, lang, files);
+    n.open_file = "";
+    n.filing = "";
     n = with_base(n, lang, source);
     n.rv_verdict = "";
     n.rv_items = [];
@@ -453,7 +801,17 @@ function with_share(m: Model, hash: String) -> Model allocates {
             if len(packed) > 0 {
                 match share_unpack(packed) { None => { } Some(v) => { values = v; } }
             }
-            let mutable n: Model = opened_code(m, lang, string_replace(source, "\r", ""), values, "");
+            let mutable files: [PFile] = [];
+            let packed_files: String = hash_param(hash, "files");
+            if len(packed_files) > 0 {
+                match share_unpack(packed_files) {
+                    None => { }
+                    Some(t) => {
+                        match json_parse(t) { Error(e) => { } Ok(v) => { files = pfiles_in(v, "files"); } }
+                    }
+                }
+            }
+            let mutable n: Model = opened_code(m, lang, string_replace(source, "\r", ""), files, values, "");
             n.clear_hash = true;
             return noticed(n, "Opened a shared " + lang_label(lang) + " program. Your own is under Samples if you saved it.");
         }
@@ -467,7 +825,7 @@ pure function has_share(hash: String) -> Bool allocates {
 pure function update(msg: Msg, m: Model) -> Model allocates {
     match msg {
         Edited(text) => {
-            let mutable n: Model = edited(with_source(m, m.lang, text));
+            let mutable n: Model = edited(with_editing(m, text));
             n.agent_note = "";
             return n;
         }
@@ -522,7 +880,7 @@ pure function update(msg: Msg, m: Model) -> Model allocates {
         Sample(id) => {
             match sample_named(id) {
                 None => { return m; }
-                Some(s) => { return opened_code(m, s.lang, sample_source(s, m), s.values, ""); }
+                Some(s) => { return opened_code(m, s.lang, sample_source(s, m), s.files, s.values, ""); }
             }
         }
         OpenMine(id) => {
@@ -530,7 +888,7 @@ pure function update(msg: Msg, m: Model) -> Model allocates {
                 None => { return m; }
                 Some(s) => {
                     if !known_lang(s.lang) { return m; }
-                    return opened_code(m, s.lang, s.source, s.values, s.name);
+                    return opened_code(m, s.lang, s.source, s.files, s.values, s.name);
                 }
             }
         }
@@ -548,7 +906,7 @@ pure function update(msg: Msg, m: Model) -> Model allocates {
             let mutable n: Model = m;
             let mutable list: [Mine] = m.mine;
             let a: Int = push(list, Mine { id: "m" + to_string(m.mine_next), lang: m.lang, name: name,
-                source: source_of(m), values: m.bindings });
+                source: source_of(m), values: m.bindings, files: files_of(m) });
             n.mine = list;
             n.mine_next = m.mine_next + 1;
             n.sheet = "";
@@ -593,11 +951,275 @@ pure function update(msg: Msg, m: Model) -> Model allocates {
                 }
             }
         }
+        // A tree row's key: `main`, or `f:` and the file's path.
+        OpenFile(row) => {
+            // A folder's row: a new file goes in it.
+            if string_starts_with(row, "d:") {
+                let mutable n: Model = m;
+                n.filing = "new";
+                n.file_draft = substring(row, 2, len(row) - 2);
+                return n;
+            }
+            let mutable path: String = "";
+            if string_starts_with(row, "f:") { path = substring(row, 2, len(row) - 2); }
+            if len(path) > 0 && file_at(files_of(m), path) < 0 { return m; }
+            let mutable n: Model = m;
+            n.open_file = path;
+            n.filing = "";
+            n.hit = 0;
+            n.mtab = "code";
+            return n;
+        }
+        FileNew => {
+            let mutable n: Model = m;
+            n.filing = "new";
+            let mutable folder: String = "";
+            let cut: Int = string_rfind(m.open_file, "/");
+            if cut > 0 { folder = substring(m.open_file, 0, cut + 1); }
+            n.file_draft = folder;
+            return n;
+        }
+        FileRename => {
+            if len(m.open_file) == 0 { return noticed(m, "The main file keeps its name; rename one of the others."); }
+            let mutable n: Model = m;
+            n.filing = "rename";
+            n.file_draft = m.open_file;
+            return n;
+        }
+        FileDraft(text) => { let mutable n: Model = m; n.file_draft = text; return n; }
+        FileCancel => { let mutable n: Model = m; n.filing = ""; n.file_draft = ""; return n; }
+        FileSave => {
+            if m.filing == "deletefolder" {
+                let target: String = m.file_from;
+                let had: [PFile] = files_of(m);
+                let mutable kept: [PFile] = [];
+                let mutable gone: Int = 0;
+                let mutable bin: [PFile] = [];
+                for f in had {
+                    if string_starts_with(f.path, target) { gone += 1; let b: Int = push(bin, f); }
+                    else { let a: Int = push(kept, f); }
+                }
+                let mutable d: Model = edited(with_files(m, m.lang, kept));
+                d.trash = bin;
+                if string_starts_with(m.open_file, target) { d.open_file = ""; }
+                d.filing = "";
+                return noticed(d, "Deleted " + target + " and the " + to_string(gone) + " file(s) in it.");
+            }
+            if !naming(m) { let mutable done: Model = m; done.filing = ""; return done; }
+            if m.filing == "folder" {
+                let name: String = string_trim(m.file_draft);
+                let made: String = folder_file(name);
+                let why0: String = file_why(m, made, "");
+                if len(name) == 0 || len(why0) > 0 { return noticed(m, or_default(why0, "Name the folder first.")); }
+                let had: [PFile] = files_of(m);
+                let mutable grown: [PFile] = [];
+                for f in had { let g: Int = push(grown, f); }
+                let h: Int = push(grown, PFile { path: made, text: "// " + made + "\n" });
+                let mutable n0: Model = edited(with_files(m, m.lang, grown));
+                n0.open_file = made;
+                n0.filing = "";
+                n0.file_draft = "";
+                return n0;
+            }
+            if m.filing == "renamefolder" {
+                let mutable to: String = string_trim(m.file_draft);
+                while string_ends_with(to, "/") { to = substring(to, 0, len(to) - 1); }
+                let from: String = m.file_from;
+                let prefix: String = to + "/";
+                if prefix == from { let mutable same: Model = m; same.filing = ""; return same; }
+                let had: [PFile] = files_of(m);
+                let mutable olds: [String] = [];
+                let mutable news: [String] = [];
+                for f in had {
+                    if string_starts_with(f.path, from) {
+                        let np: String = prefix + substring(f.path, len(from), len(f.path) - len(from));
+                        let why1: String = file_why(m, np, f.path);
+                        if len(why1) > 0 { return noticed(m, why1); }
+                        let a1: Int = push(olds, f.path);
+                        let b1: Int = push(news, np);
+                    }
+                }
+                let after: Model = moved_project(m, olds, news);
+                let changed: Int = texts_changed(m, after);
+                let mutable n1: Model = edited(after);
+                if string_starts_with(m.open_file, from) {
+                    n1.open_file = prefix + substring(m.open_file, len(from), len(m.open_file) - len(from));
+                }
+                n1.filing = "";
+                n1.file_draft = "";
+                return noticed(n1, "Renamed " + from + " to " + prefix + "." + moved_note(changed));
+            }
+            let path: String = string_trim(m.file_draft);
+            let mutable was: String = "";
+            if m.filing == "rename" { was = m.open_file; }
+            let why: String = file_why(m, path, was);
+            if len(why) > 0 { return noticed(m, why); }
+            let files: [PFile] = files_of(m);
+            let mutable out: [PFile] = [];
+            if m.filing == "rename" {
+                if path == was { let mutable same: Model = m; same.filing = ""; return same; }
+                let olds: [String] = [was];
+                let news: [String] = [path];
+                let after: Model = moved_project(m, olds, news);
+                let changed: Int = texts_changed(m, after);
+                let mutable r: Model = edited(after);
+                r.open_file = path;
+                r.filing = "";
+                r.file_draft = "";
+                return noticed(r, "Renamed " + was + " to " + path + "." + moved_note(changed));
+            } else {
+                for f in files { let c: Int = push(out, f); }
+                let d: Int = push(out, PFile { path: path, text: "// " + path + "\n" });
+            }
+            let mutable n: Model = edited(with_files(m, m.lang, out));
+            n.open_file = path;
+            n.filing = "";
+            n.file_draft = "";
+            return n;
+        }
+        // `key<TAB>x,y`: the row right-clicked and where the pointer was.
+        Menu(at) => {
+            if !has_tree(m) { return m; }
+            let parts: [String] = string_split(at, "\t");
+            let mutable n: Model = m;
+            n.menu = parts[0];
+            n.menu_at = "";
+            if len(parts) > 1 { n.menu_at = parts[1]; }
+            if len(n.menu) == 0 { n.menu = "tree"; }
+            return n;
+        }
+        MenuClose => { let mutable n: Model = m; n.menu = ""; return n; }
+        // A file from the computer: `.bx` text, added to the folder the dialog names.
+        Imported(value) => {
+            let f: StarFile = star_file(value);
+            if f.refused { return noticed(m, f.name + " is larger than 256 KB, so it wasn't added."); }
+            if !string_ends_with(f.name, ".bx") { return noticed(m, f.name + " is not a Burxt file: only .bx files join the project."); }
+            if !has_tree(m) { return noticed(m, "BMX is one document, so it has no other files."); }
+            let mutable text: String = "";
+            match encoding_base64_decode(f.bytes) {
+                None => { return noticed(m, f.name + " could not be read."); }
+                Some(bytes) => {
+                    if !encoding_bytes_in_range(bytes) { return noticed(m, f.name + " could not be read."); }
+                    text = from_bytes(bytes);
+                }
+            }
+            if !is_valid_utf8(text) { return noticed(m, f.name + " is not text, so it wasn't added."); }
+            let path: String = m.file_from + f.name;
+            let files: [PFile] = files_of(m);
+            let at: Int = file_at(files, path);
+            let mutable was: String = "";
+            if at >= 0 { was = path; }
+            let why: String = file_why(m, path, was);
+            if len(why) > 0 { return noticed(m, f.name + ": " + why); }
+            let mutable out: [PFile] = [];
+            for x in files { if x.path != path { let a: Int = push(out, x); } }
+            let b: Int = push(out, PFile { path: path, text: string_replace(text, "\r", "") });
+            let mutable n: Model = edited(with_files(m, m.lang, out));
+            n.open_file = path;
+            if at >= 0 { return noticed(n, "Replaced " + path + " with the file from your computer."); }
+            return noticed(n, "Added " + path + ".");
+        }
+        Undelete => {
+            if len(m.trash) == 0 { return m; }
+            let files: [PFile] = files_of(m);
+            let mutable out: [PFile] = [];
+            for f in files { let a: Int = push(out, f); }
+            let mutable back: Int = 0;
+            for t in m.trash {
+                if file_at(out, t.path) < 0 { let b: Int = push(out, t); back += 1; }
+            }
+            let mutable n: Model = edited(with_files(m, m.lang, out));
+            n.open_file = m.trash[0].path;
+            n.trash = [];
+            return noticed(n, "Restored " + to_string(back) + " file(s).");
+        }
+        MenuDo(what) => {
+            let kind: String = menu_kind(m);
+            let target: String = menu_target(m);
+            let mutable n: Model = m;
+            n.menu = "";
+            if what == "open" && kind == "file" { return update(Msg.OpenFile("f:" + target), n); }
+            if what == "rename" && kind == "file" {
+                n.open_file = target;
+                return update(Msg.FileRename, n);
+            }
+            if what == "delete" && kind == "file" {
+                n.open_file = target;
+                return update(Msg.FileDelete, n);
+            }
+            if what == "new" {
+                n.filing = "new";
+                n.file_draft = "";
+                if kind == "folder" { n.file_draft = target; }
+                if kind == "file" {
+                    let cut: Int = string_rfind(target, "/");
+                    if cut > 0 { n.file_draft = substring(target, 0, cut + 1); }
+                }
+                return n;
+            }
+            if what == "newfolder" {
+                n.filing = "folder";
+                n.file_draft = "";
+                if kind == "folder" { n.file_draft = target; }
+                return n;
+            }
+            if what == "renamefolder" && kind == "folder" {
+                n.filing = "renamefolder";
+                n.file_from = target;
+                n.file_draft = substring(target, 0, len(target) - 1);
+                return n;
+            }
+            if what == "deletefolder" && kind == "folder" {
+                n.filing = "deletefolder";
+                n.file_from = target;
+                return n;
+            }
+            if what == "add" {
+                n.filing = "add";
+                n.file_from = "";
+                if kind == "folder" { n.file_from = target; }
+                if kind == "file" { n.file_from = folder_part(target); }
+                return n;
+            }
+            if what == "download" && kind == "file" {
+                n.filing = "download";
+                n.file_from = target;
+                return n;
+            }
+            if what == "downloadmain" {
+                n.filing = "download";
+                n.file_from = file_name(m.lang);
+                return n;
+            }
+            if what == "downloadall" {
+                n.filing = "download";
+                n.file_from = "*";
+                return n;
+            }
+            return n;
+        }
+        FileDelete => {
+            if len(m.open_file) == 0 { return noticed(m, "The main file cannot be deleted."); }
+            let gone: String = m.open_file;
+            let mutable out: [PFile] = [];
+            let mutable bin: [PFile] = [];
+            let files: [PFile] = files_of(m);
+            for f in files {
+                if f.path != gone { let a: Int = push(out, f); }
+                else { let b: Int = push(bin, f); }
+            }
+            let mutable n: Model = edited(with_files(m, m.lang, out));
+            n.trash = bin;
+            n.open_file = "";
+            n.filing = "";
+            return noticed(n, "Deleted " + gone + ".");
+        }
         Problem(key) => {
             match diag_at(m, key) {
                 None => { return m; }
                 Some(d) => {
                     let mutable n: Model = m;
+                    if len(d.file) == 0 || file_at(files_of(m), d.file) >= 0 { n.open_file = d.file; }
                     n.hit = d.line;
                     n.mtab = "code";
                     return n;
@@ -674,6 +1296,11 @@ pure function update(msg: Msg, m: Model) -> Model allocates {
         // so the visitor hears why nothing was added.
         Chosen(value) => {
             let f: StarFile = star_file(value);
+            if string_ends_with(f.name, ".bx") && has_tree(m) {
+                let mutable into: Model = m;
+                into.file_from = folder_part(m.open_file);
+                return update(Msg.Imported(value), into);
+            }
             let mutable n: Model = m;
             n.upload_go = 0;
             n.bottom = "assets";
@@ -717,6 +1344,9 @@ pure function saved_text(m: Model) -> String allocates {
     let r: Int = push(f, json_field("base_burxt", json_text(m.base_burxt)));
     let s: Int = push(f, json_field("base_bmx", json_text(m.base_bmx)));
     let t: Int = push(f, json_field("base_star", json_text(m.base_star)));
+    let u: Int = push(f, json_field("files_burxt", pfiles_json(m.files_burxt)));
+    let w: Int = push(f, json_field("files_star", pfiles_json(m.files_star)));
+    let x: Int = push(f, json_field("open_file", json_text(m.open_file)));
     return json_render(json_object(f));
 }
 
@@ -736,6 +1366,10 @@ function with_saved(m: Model, text: String) -> Model allocates {
             if jhas(v, "src_bmx") { n.src_bmx = string_replace(jtext(v, "src_bmx"), "\r", ""); }
             if jhas(v, "src_star") { n.src_star = string_replace(jtext(v, "src_star"), "\r", ""); }
             if jhas(v, "bindings") { n.bindings = jtext(v, "bindings"); }
+            if jhas(v, "files_burxt") { n.files_burxt = pfiles_in(v, "files_burxt"); }
+            if jhas(v, "files_star") { n.files_star = pfiles_in(v, "files_star"); }
+            n.open_file = jtext(v, "open_file");
+            if len(n.open_file) > 0 && file_at(files_of(n), n.open_file) < 0 { n.open_file = ""; }
             if jhas(v, "base_burxt") { n.base_burxt = jtext(v, "base_burxt"); }
             if jhas(v, "base_bmx") { n.base_bmx = jtext(v, "base_bmx"); }
             if jhas(v, "base_star") { n.base_star = jtext(v, "base_star"); }
@@ -765,8 +1399,8 @@ function persist(m: Model, mutable out: [StarCmd]) -> Int allocates {
 // ---- what to go and do ---------------------------------------------------------------------------
 
 function check_now(m: Model, mutable out: [StarCmd]) -> Int allocates {
-    let body: String = request_body(m.lang, source_of(m), m.bindings, m.ws);
-    let asked: String = check_request(m.lang, source_of(m), m.bindings, m.ws, base_of(m));
+    let body: String = request_body(m.lang, source_of(m), files_of(m), m.bindings, m.ws);
+    let asked: String = check_request(m.lang, source_of(m), files_of(m), m.bindings, m.ws, base_of(m));
     let a: Int = push(out, StarCmd.Send(t_check(m.rev), "/api/check", asked));
     if m.lang == "bmx" {
         let b: Int = push(out, StarCmd.Send(t_live_started(), "/api/run", body));
@@ -784,7 +1418,7 @@ function commands(msg: Msg, m: Model) -> [StarCmd] allocates {
             if m.lang == "bmx" {
                 let c: Int = check_now(m, out);
             } else if m.run == "starting" {
-                let body: String = request_body(m.lang, source_of(m), m.bindings, m.ws);
+                let body: String = request_body(m.lang, source_of(m), files_of(m), m.bindings, m.ws);
                 let a: Int = push(out, StarCmd.Send(t_run_started(), "/api/run", body));
             }
         }
@@ -813,13 +1447,31 @@ function commands(msg: Msg, m: Model) -> [StarCmd] allocates {
         RenameText(text) => { }
         RenameDone => { let a: Int = persist(m, out); }
         RenameCancel => { }
+        OpenFile(row) => {
+            if string_starts_with(row, "d:") { let f: Int = push(out, StarCmd.Focus(".file-input")); }
+            else { let a: Int = persist(m, out); }
+        }
+        FileNew => { let a: Int = push(out, StarCmd.Focus(".file-input")); }
+        FileRename => { let a: Int = push(out, StarCmd.Focus(".file-input")); }
+        FileDraft(text) => { }
+        FileCancel => { }
+        FileSave => { let a: Int = persist(m, out); }
+        FileDelete => { let a: Int = persist(m, out); }
+        Menu(at) => { let a: Int = push(out, StarCmd.Focus(".ctx button")); }
+        MenuClose => { }
+        Undelete => { let a: Int = persist(m, out); }
+        Imported(value) => { let a: Int = persist(m, out); }
+        MenuDo(what) => {
+            if naming(m) { let f: Int = push(out, StarCmd.Focus(".file-input")); }
+            else if len(m.filing) == 0 { let a: Int = persist(m, out); }
+        }
         DeleteMine(id) => { let a: Int = persist(m, out); }
         // The caret goes to the problem's line and column; the line is lit as well, until the next edit.
         Problem(key) => {
             match diag_at(m, key) {
                 None => { }
                 Some(d) => {
-                    let at: Int = offset_of(source_of(m), d.line, d.col);
+                    let at: Int = offset_of(text_in(m, d.file), d.line, d.col);
                     let a: Int = push(out, StarCmd.Select(".ed", at, at));
                 }
             }
@@ -850,7 +1502,7 @@ function commands(msg: Msg, m: Model) -> [StarCmd] allocates {
             let mutable text: String = "";
             if what == "command" { text = mcp_command(m); }
             if what == "json" { text = mcp_json(m); }
-            if what == "share" { text = share_link(m.origin, m.lang, source_of(m), m.bindings); }
+            if what == "share" { text = share_link(m.origin, m.lang, source_of(m), m.bindings, files_text(m)); }
             if len(text) > 0 { let a: Int = push(out, StarCmd.Copy(t_copy(), text)); }
         }
     }
@@ -1106,11 +1758,11 @@ function arrived(tag: Int, value: String, m: Model) -> Model allocates {
         match asset_named(m, m.inserting) {
             None => { return m; }
             Some(a) => {
-                let text: String = source_of(m);
+                let text: String = editing_of(m);
                 let at: Int = clamp(field_int(value, 0, len(text)), 0, len(text));
                 let upto: Int = clamp(field_int(value, 1, at), at, len(text));
                 let put: String = asset_reference(m, a);
-                let mutable n: Model = edited(with_source(m, m.lang, spliced(text, at, upto - at, put)));
+                let mutable n: Model = edited(with_editing(m, spliced(text, at, upto - at, put)));
                 n.caret = at + len(put);
                 n.inserting = "";
                 n.mtab = "code";
@@ -1121,22 +1773,22 @@ function arrived(tag: Int, value: String, m: Model) -> Model allocates {
     }
     // A claimed key: the key, then the editor's selection, `Tab<TAB>start<TAB>end`.
     if tag == t_indent() {
-        let text: String = source_of(m);
+        let text: String = editing_of(m);
         let at: Int = clamp(field_int(value, 1, 0), 0, len(text));
         let upto: Int = clamp(field_int(value, 2, at), at, len(text));
-        let mutable n: Model = edited(with_source(m, m.lang, spliced(text, at, upto - at, "    ")));
+        let mutable n: Model = edited(with_editing(m, spliced(text, at, upto - at, "    ")));
         n.caret = at + 4;
         n.agent_note = "";
         return n;
     }
     if tag == t_outdent() {
-        let text: String = source_of(m);
+        let text: String = editing_of(m);
         let caret: Int = clamp(field_int(value, 1, 0), 0, len(text));
         let at: Int = start_of_line_at(text, caret);
         let mutable cut: Int = 0;
         while cut < 4 && at + cut < len(text) && byte_at(text, at + cut) == 32 { cut += 1; }
         let mutable n: Model = m;
-        if cut > 0 { n = edited(with_source(m, m.lang, spliced(text, at, cut, ""))); }
+        if cut > 0 { n = edited(with_editing(m, spliced(text, at, cut, ""))); }
         n.caret = caret - cut;
         if n.caret < at { n.caret = at; }
         return n;
@@ -1163,6 +1815,16 @@ function arrived(tag: Int, value: String, m: Model) -> Model allocates {
         let mutable n: Model = m;
         n.origin = here.origin;
         n.clear_hash = false;
+        // A file in the tree is a link, `#open=<row key>`: following it opens the file, and the
+        // address is cleared again. (A link rather than a click handler, so the same row can carry
+        // the right-click menu: star 0.4's driver gives an event to the nearest element with ANY
+        // handler, so a click handler inside would swallow the right click.)
+        let opening: String = hash_param(here.hash, "open");
+        if len(opening) > 0 {
+            let mutable o: Model = update(Msg.OpenFile(opening), n);
+            o.clear_hash = true;
+            return o;
+        }
         if has_share(here.hash) {
             if m.loaded { return with_share(n, here.hash); }
             n.share_in = here.hash;
@@ -1172,6 +1834,8 @@ function arrived(tag: Int, value: String, m: Model) -> Model allocates {
     if tag == t_escape() {
         let mutable n: Model = m;
         if len(m.renaming) > 0 { n.renaming = ""; return n; }
+        if len(m.menu) > 0 { n.menu = ""; return n; }
+        if len(m.filing) > 0 { n.filing = ""; return n; }
         n.sheet = "";
         n.resizing = false;
         n.welcomed = true;
@@ -1325,6 +1989,15 @@ pure function to_text(m: Model) -> String allocates {
     let a2: Int = push(f, json_field("src_burxt", json_text(m.src_burxt)));
     let a3: Int = push(f, json_field("src_bmx", json_text(m.src_bmx)));
     let a4: Int = push(f, json_field("src_star", json_text(m.src_star)));
+    let j1: Int = push(f, json_field("files_burxt", pfiles_json(m.files_burxt)));
+    let j2: Int = push(f, json_field("files_star", pfiles_json(m.files_star)));
+    let j3: Int = push(f, json_field("open_file", json_text(m.open_file)));
+    let j4: Int = push(f, json_field("filing", json_text(m.filing)));
+    let j5: Int = push(f, json_field("file_draft", json_text(m.file_draft)));
+    let j6: Int = push(f, json_field("file_from", json_text(m.file_from)));
+    let j7: Int = push(f, json_field("menu", json_text(m.menu)));
+    let j8: Int = push(f, json_field("menu_at", json_text(m.menu_at)));
+    let j9: Int = push(f, json_field("trash", pfiles_json(m.trash)));
     let a5: Int = push(f, json_field("bindings", json_text(m.bindings)));
     let a6: Int = push(f, json_field("ws", json_text(m.ws)));
     let a8: Int = push(f, json_field("rev", json_int(m.rev)));
@@ -1423,6 +2096,15 @@ function from_text(text: String) -> Model allocates {
         src_burxt: kept_or(v, "src_burxt", first_sample("burxt").source),
         src_bmx: kept_or(v, "src_bmx", first_sample("bmx").source),
         src_star: kept_or(v, "src_star", first_sample("star").source),
+        files_burxt: pfiles_in(v, "files_burxt"),
+        files_star: pfiles_in(v, "files_star"),
+        open_file: jtext(v, "open_file"),
+        filing: jtext(v, "filing"),
+        file_draft: jtext(v, "file_draft"),
+        file_from: jtext(v, "file_from"),
+        menu: jtext(v, "menu"),
+        menu_at: jtext(v, "menu_at"),
+        trash: pfiles_in(v, "trash"),
         bindings: jtext(v, "bindings"),
         ws: jtext(v, "ws"),
         rev: jint(v, "rev", 0),
@@ -1500,7 +2182,7 @@ pure function on(yes: Bool, base: String) -> String allocates {
 }
 
 pure function digits(m: Model) -> String allocates {
-    let lines: Int = string_count(source_of(m), "\n") + 1;
+    let lines: Int = string_count(editing_of(m), "\n") + 1;
     let mutable d: Int = len(to_string(lines));
     if d < 2 { d = 2; }
     return to_string(d);
@@ -1532,6 +2214,28 @@ pure function copy_class(m: Model, what: String) -> String {
     return "btn small copy";
 }
 
+// The project's other files, as the text a share link packs; `""` when there are none.
+pure function files_text(m: Model) -> String allocates {
+    let files: [PFile] = files_of(m);
+    if len(files) == 0 { return ""; }
+    let mutable f: [Field] = [];
+    let a: Int = push(f, json_field("files", pfiles_json(files)));
+    return json_render(json_object(f));
+}
+
+// A new folder starts with one file named after it: `services` holds `services/services.bx`.
+pure function folder_file(name: String) -> String allocates {
+    let mutable n: String = name;
+    while string_ends_with(n, "/") { n = substring(n, 0, len(n) - 1); }
+    let parts: [String] = string_split(n, "/");
+    return n + "/" + parts[len(parts) - 1] + ".bx";
+}
+
+pure function file_save_label(m: Model) -> String {
+    if m.filing == "rename" || m.filing == "renamefolder" { return "Rename"; }
+    return "Create";
+}
+
 pure function share_label(m: Model) -> String {
     if m.copied == "share" { return "Link copied"; }
     return "Share";
@@ -1548,8 +2252,9 @@ pure function problems(m: Model) -> [Problem] allocates {
     let mutable out: [Problem] = [];
     let mutable i: Int = 0;
     for d in m.diags {
-        let a: Int = push(out, Problem { key: to_string(i), cls: "prob " + d.sev, msg: d.msg,
-            where: "Ln " + to_string(d.line) + ", Col " + to_string(d.col) });
+        let mutable where: String = "Ln " + to_string(d.line) + ", Col " + to_string(d.col);
+        if len(d.file) > 0 { where = d.file + "  " + where; }
+        let a: Int = push(out, Problem { key: to_string(i), cls: "prob " + d.sev, msg: d.msg, where: where });
         i += 1;
     }
     return out;
@@ -1733,8 +2438,10 @@ pure function mine_count(m: Model, lang: String) -> Int allocates {
 }
 
 pure function filebar_name(m: Model) -> String allocates {
-    if len(m.opened) > 0 { return file_name(m.lang) + "  ·  " + m.opened; }
-    return file_name(m.lang);
+    let mutable name: String = file_name(m.lang);
+    if len(m.open_file) > 0 { name = m.open_file; }
+    if len(m.opened) > 0 { return name + "  ·  " + m.opened; }
+    return name;
 }
 ===
 
@@ -1803,12 +2510,97 @@ pure function filebar_name(m: Model) -> String allocates {
                 :span: class=lbl child="Save as sample" :!span:
             :!button:
         :!div:
+        :div: class="editwrap on"
+        :if: true
+            :nav: class=tree aria-label="Explorer"
+                :div: class=tree-head
+                    :span: class=tree-title child="Explorer" :!span:
+                    :span: class={{ on(!has_tree(model), "tree-tools") }}
+                        :button: class="btn icon tiny" title="New File" aria-label="New File" on:click=Msg.FileNew
+                            :span: class="i i-plus" aria-hidden=true child={} :!span:
+                        :!button:
+                        :button: class="btn icon tiny" title="New Folder" aria-label="New Folder" on:click=Msg.MenuDo("newfolder")
+                            :span: class="i i-folder-plus" aria-hidden=true child={} :!span:
+                        :!button:
+                        :button: class="btn icon tiny" title="Add Files from Your Computer" aria-label="Add Files from Your Computer" on:click=Msg.MenuDo("add")
+                            :span: class="i i-upload" aria-hidden=true child={} :!span:
+                        :!button:
+                    :!span:
+                :!div:
+                :div: class=tree-rows on:contextmenu=Msg.Menu("tree\t" + value)
+                :for: t in tree_rows(model) key t.key
+                    :a: class={{ t.cls }} style={{ t.pad }} title={{ t.title }} href={{ t.href }} draggable=false on:contextmenu=Msg.Menu(key + "\t" + value)
+                        :span: class={{ t.icon }} aria-hidden=true child={} :!span:
+                        :span: class=tname child={t.label} :!span:
+                    :!a:
+                :!for:
+                :!div:
+                :if: len(model.trash) > 0 && len(model.filing) == 0
+                    :div: class=file-actions
+                        :button: class="btn small undo" child={undelete_label(model)} on:click=Msg.Undelete :!button:
+                    :!div:
+                :!if:
+                :if: has_tree(model)
+                    :p: class=tree-tip child="Right-click a file or folder for more." :!p:
+                :!if:
+                :div: class="tree-head tree-sub"
+                    :span: class=tree-title child="Samples" :!span:
+                :!div:
+                :for: item in samples_of(model.lang) key item.id
+                    :button: class={{ sample_row_class(model, item.title) }} title={{ item.blurb }} on:click=Msg.Sample(key)
+                        :span: class=lvl child={to_string(item.level)} :!span:
+                        :span: class=tname child={item.title} :!span:
+                    :!button:
+                :!for:
+                :for: mine in mine_of(model.mine, model.lang) key mine.id
+                    :button: class="trow file sample mine" title="One of your samples, kept in this browser" on:click=Msg.OpenMine(key)
+                        :span: class="i i-save" aria-hidden=true child={} :!span:
+                        :span: class=tname child={mine.name} :!span:
+                    :!button:
+                :!for:
+                :if: len(model.menu) > 0
+                    :div: class=ctx-shade child={} on:click=Msg.MenuClose :!div:
+                    :div: class=ctx role=menu style={{ menu_style(model) }}
+                        :p: class=ctx-title child={menu_title(model)} :!p:
+                        :if: menu_kind(model) == "file"
+                            :button: role=menuitem child="Open" on:click=Msg.MenuDo("open") :!button:
+                            :button: role=menuitem child="Rename…" on:click=Msg.MenuDo("rename") :!button:
+                            :hr: :!hr:
+                            :button: role=menuitem child="New File Here…" on:click=Msg.MenuDo("new") :!button:
+                            :button: role=menuitem child="Add Files Here from Computer…" on:click=Msg.MenuDo("add") :!button:
+                            :button: role=menuitem child="Download" on:click=Msg.MenuDo("download") :!button:
+                            :hr: :!hr:
+                            :button: class=danger role=menuitem child="Delete" on:click=Msg.MenuDo("delete") :!button:
+                        :!if:
+                        :if: menu_kind(model) == "folder"
+                            :button: role=menuitem child="New File in Folder…" on:click=Msg.MenuDo("new") :!button:
+                            :button: role=menuitem child="New Folder Inside…" on:click=Msg.MenuDo("newfolder") :!button:
+                            :button: role=menuitem child="Add Files from Computer…" on:click=Msg.MenuDo("add") :!button:
+                            :button: role=menuitem child="Rename Folder…" on:click=Msg.MenuDo("renamefolder") :!button:
+                            :hr: :!hr:
+                            :button: class=danger role=menuitem child={delete_folder_label(model)} on:click=Msg.MenuDo("deletefolder") :!button:
+                        :!if:
+                        :if: menu_kind(model) == "main"
+                            :button: role=menuitem child="New File…" on:click=Msg.MenuDo("new") :!button:
+                            :button: role=menuitem child="New Folder…" on:click=Msg.MenuDo("newfolder") :!button:
+                            :button: role=menuitem child="Add Files from Computer…" on:click=Msg.MenuDo("add") :!button:
+                            :hr: :!hr:
+                            :button: role=menuitem child="Download This File" on:click=Msg.MenuDo("downloadmain") :!button:
+                            :button: role=menuitem child="Download Project (.zip)" on:click=Msg.MenuDo("downloadall") :!button:
+                        :!if:
+                    :!div:
+                :!if:
+                :if: has_tree(model) && len(files_of(model)) == 0 && len(model.filing) == 0
+                    :p: class=tree-hint child={tree_hint()} :!p:
+                :!if:
+            :!nav:
+        :!if:
         :div: class=scroller
             :div: class={{ "stack d" + digits(model) }}
                 :pre: class=hl aria-hidden=true
-                    :for: row in editor_rows(model.lang, source_of(model), model.diags) key to_string(row.n)
+                    :for: row in editor_rows(model.lang, editing_of(model), diags_here(model)) key to_string(row.n)
                         :div: class={{ row_class(model, row.n) }}
-                            :span: class={{ "gn " + row.mark }} title={{ line_note(model.diags, row.n) }} child={to_string(row.n)} :!span:
+                            :span: class={{ "gn " + row.mark }} title={{ line_note(diags_here(model), row.n) }} child={to_string(row.n)} :!span:
                             :div: class=cx
                                 :for: p in row.pieces key p.key
                                     :span: class={{ p.cls }} child={p.text} :!span:
@@ -1817,9 +2609,10 @@ pure function filebar_name(m: Model) -> String allocates {
                         :!div:
                     :!for:
                 :!pre:
-                :textarea: class=ed spellcheck=false autocomplete=off autocapitalize=off aria-label="Code editor" child={source_of(model)} on:input=Msg.Edited(value)
+                :textarea: class=ed spellcheck=false autocomplete=off autocapitalize=off aria-label="Code editor" child={editing_of(model)} on:input=Msg.Edited(value)
                 :!textarea:
             :!div:
+        :!div:
         :!div:
         :div: class=dock
             :div: class=dock-tabs role=tablist
@@ -2040,103 +2833,152 @@ pure function filebar_name(m: Model) -> String allocates {
             :h2: child=Samples :!h2:
             :button: class="btn icon" aria-label="Close" title="Close (Esc)" child=× on:click=Msg.Close :!button:
         :!div:
-        :p: class=sheet-sub child="Start at 1. Each sample teaches one thing, and the last in each language is a real small program. Opening one replaces the code in that language." :!p:
+        :p: class=sheet-sub child={sheet_sub_samples(model)} :!p:
         :div: class=ex-cols
-            :div: class=ex-col
-                :h3: child=Burxt :!h3:
-                :for: item in samples_of("burxt") key item.id
-                    :button: class=ex on:click=Msg.Sample(key)
-                        :span: class=lvl child={to_string(item.level)} :!span:
-                        :span: class=ex-text
-                            :span: class=ex-title child={item.title} :!span:
-                            :span: class=ex-blurb child={item.blurb} :!span:
-                        :!span:
-                    :!button:
-                :!for:
-                :h4: child="My samples" :!h4:
-                :if: mine_count(model, "burxt") == 0
-                    :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
-                :!if:
-                :for: item in mine_of(model.mine, "burxt") key item.id
-                    :div: class=mine-row
-                        :if: model.renaming == item.id
-                            :form: class=rename on:submit=Msg.RenameDone
-                                :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
-                                :button: class="btn small primary" type=submit child=Rename :!button:
-                            :!form:
-                        :!if:
-                        :if: model.renaming != item.id
-                            :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
-                            :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
-                            :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
-                        :!if:
-                    :!div:
-                :!for:
-            :!div:
-            :div: class=ex-col
-                :h3: child=BMX :!h3:
-                :for: item in samples_of("bmx") key item.id
-                    :button: class=ex on:click=Msg.Sample(key)
-                        :span: class=lvl child={to_string(item.level)} :!span:
-                        :span: class=ex-text
-                            :span: class=ex-title child={item.title} :!span:
-                            :span: class=ex-blurb child={item.blurb} :!span:
-                        :!span:
-                    :!button:
-                :!for:
-                :h4: child="My samples" :!h4:
-                :if: mine_count(model, "bmx") == 0
-                    :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
-                :!if:
-                :for: item in mine_of(model.mine, "bmx") key item.id
-                    :div: class=mine-row
-                        :if: model.renaming == item.id
-                            :form: class=rename on:submit=Msg.RenameDone
-                                :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
-                                :button: class="btn small primary" type=submit child=Rename :!button:
-                            :!form:
-                        :!if:
-                        :if: model.renaming != item.id
-                            :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
-                            :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
-                            :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
-                        :!if:
-                    :!div:
-                :!for:
-            :!div:
-            :div: class=ex-col
-                :h3: child=star :!h3:
-                :for: item in samples_of("star") key item.id
-                    :button: class=ex on:click=Msg.Sample(key)
-                        :span: class=lvl child={to_string(item.level)} :!span:
-                        :span: class=ex-text
-                            :span: class=ex-title child={item.title} :!span:
-                            :span: class=ex-blurb child={item.blurb} :!span:
-                        :!span:
-                    :!button:
-                :!for:
-                :h4: child="My samples" :!h4:
-                :if: mine_count(model, "star") == 0
-                    :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
-                :!if:
-                :for: item in mine_of(model.mine, "star") key item.id
-                    :div: class=mine-row
-                        :if: model.renaming == item.id
-                            :form: class=rename on:submit=Msg.RenameDone
-                                :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
-                                :button: class="btn small primary" type=submit child=Rename :!button:
-                            :!form:
-                        :!if:
-                        :if: model.renaming != item.id
-                            :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
-                            :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
-                            :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
-                        :!if:
-                    :!div:
-                :!for:
-            :!div:
+            :if: model.lang == "burxt"
+                :div: class=ex-col
+                    :h3: child=Burxt :!h3:
+                    :for: item in samples_of("burxt") key item.id
+                        :button: class=ex on:click=Msg.Sample(key)
+                            :span: class=lvl child={to_string(item.level)} :!span:
+                            :span: class=ex-text
+                                :span: class=ex-title child={item.title} :!span:
+                                :span: class=ex-blurb child={item.blurb} :!span:
+                            :!span:
+                        :!button:
+                    :!for:
+                    :h4: child="My samples" :!h4:
+                    :if: mine_count(model, "burxt") == 0
+                        :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
+                    :!if:
+                    :for: item in mine_of(model.mine, "burxt") key item.id
+                        :div: class=mine-row
+                            :if: model.renaming == item.id
+                                :form: class=rename on:submit=Msg.RenameDone
+                                    :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
+                                    :button: class="btn small primary" type=submit child=Rename :!button:
+                                :!form:
+                            :!if:
+                            :if: model.renaming != item.id
+                                :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
+                                :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
+                                :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
+                            :!if:
+                        :!div:
+                    :!for:
+                :!div:
+            :!if:
+            :if: model.lang == "bmx"
+                :div: class=ex-col
+                    :h3: child=BMX :!h3:
+                    :for: item in samples_of("bmx") key item.id
+                        :button: class=ex on:click=Msg.Sample(key)
+                            :span: class=lvl child={to_string(item.level)} :!span:
+                            :span: class=ex-text
+                                :span: class=ex-title child={item.title} :!span:
+                                :span: class=ex-blurb child={item.blurb} :!span:
+                            :!span:
+                        :!button:
+                    :!for:
+                    :h4: child="My samples" :!h4:
+                    :if: mine_count(model, "bmx") == 0
+                        :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
+                    :!if:
+                    :for: item in mine_of(model.mine, "bmx") key item.id
+                        :div: class=mine-row
+                            :if: model.renaming == item.id
+                                :form: class=rename on:submit=Msg.RenameDone
+                                    :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
+                                    :button: class="btn small primary" type=submit child=Rename :!button:
+                                :!form:
+                            :!if:
+                            :if: model.renaming != item.id
+                                :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
+                                :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
+                                :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
+                            :!if:
+                        :!div:
+                    :!for:
+                :!div:
+            :!if:
+            :if: model.lang == "star"
+                :div: class=ex-col
+                    :h3: child=star :!h3:
+                    :for: item in samples_of("star") key item.id
+                        :button: class=ex on:click=Msg.Sample(key)
+                            :span: class=lvl child={to_string(item.level)} :!span:
+                            :span: class=ex-text
+                                :span: class=ex-title child={item.title} :!span:
+                                :span: class=ex-blurb child={item.blurb} :!span:
+                            :!span:
+                        :!button:
+                    :!for:
+                    :h4: child="My samples" :!h4:
+                    :if: mine_count(model, "star") == 0
+                        :p: class=mine-empty child="None yet. Write something, then Save as sample." :!p:
+                    :!if:
+                    :for: item in mine_of(model.mine, "star") key item.id
+                        :div: class=mine-row
+                            :if: model.renaming == item.id
+                                :form: class=rename on:submit=Msg.RenameDone
+                                    :input: class="rename-input" value={{ model.rename_draft }} aria-label="New name" on:input=Msg.RenameText(value) :!input:
+                                    :button: class="btn small primary" type=submit child=Rename :!button:
+                                :!form:
+                            :!if:
+                            :if: model.renaming != item.id
+                                :button: class=mine-open title="Open" child={item.name} on:click=Msg.OpenMine(key) :!button:
+                                :button: class="btn ghost small" child=Rename on:click=Msg.RenameStart(key) :!button:
+                                :button: class="btn ghost small del-mine" child=Delete on:click=Msg.DeleteMine(key) :!button:
+                            :!if:
+                        :!div:
+                    :!for:
+                :!div:
+            :!if:
         :!div:
         :p: class=fine child="My samples are kept in this browser only. Clearing this site's data removes them." :!p:
+    :!div:
+:!if:
+
+:if: len(model.filing) > 0
+    :div: class=modal-shade child={} on:click=Msg.FileCancel :!div:
+    :div: class="sheet file-sheet" role=dialog aria-label={{ dialog_title(model) }}
+        :div: class=sheet-head
+            :h2: child={dialog_title(model)} :!h2:
+            :button: class="btn icon" aria-label="Close" title="Close (Esc)" child=× on:click=Msg.FileCancel :!button:
+        :!div:
+        :p: class=sheet-sub child={dialog_sub(model)} :!p:
+        :if: naming(model)
+            :form: class=save-form on:submit=Msg.FileSave
+                :input: class="file-input" value={{ model.file_draft }} placeholder={{ file_placeholder(model) }} aria-label="Name" spellcheck=false autocomplete=off on:input=Msg.FileDraft(value) :!input:
+                :button: class="btn primary" type=submit child={file_save_label(model)} :!button:
+            :!form:
+            :p: class=file-note child={file_draft_note(model)} :!p:
+        :!if:
+        :if: model.filing == "deletefolder"
+            :div: class=sheet-foot
+                :button: class="btn" child="Cancel" on:click=Msg.FileCancel :!button:
+                :button: class="btn primary danger-btn" child="Delete" on:click=Msg.FileSave :!button:
+            :!div:
+        :!if:
+        :if: model.filing == "add"
+            :label: class=dropzone
+                :span: class="i i-upload big" aria-hidden=true child={} :!span:
+                :span: class=dz-main child="Choose .bx files…" :!span:
+                :span: class=dz-sub child="or drop them on the editor" :!span:
+                :input: class=pick type=file accept=".bx" multiple max-bytes=262144 on:file=Msg.Imported(value) :!input:
+            :!label:
+            :div: class=sheet-foot
+                :button: class="btn primary" child="Done" on:click=Msg.FileCancel :!button:
+            :!div:
+        :!if:
+        :if: model.filing == "download"
+            :form: class="sheet-foot dl-form" method=post action="/api/download"
+                :input: type=hidden name=request value={{ download_request(model) }} :!input:
+                :input: type=hidden name=what value={{ model.file_from }} :!input:
+                :button: class="btn" type=button child="Close" on:click=Msg.FileCancel :!button:
+                :button: class="btn primary" type=submit child={"Download " + download_name(model)} :!button:
+            :!form:
+        :!if:
     :!div:
 :!if:
 

@@ -2,4 +2,4 @@
 # resolved — so the next person to fetch gets these bytes even if the tag has moved.
 # Commit this file. Do not edit it by hand.
 package  bmx  https://github.com/andrecorugda/bmx  burxt-0.12.1  d9940651a8207986f2a5a3b7a9673e3245bf78ca
-package  star  https://github.com/andrecorugda/star-burxt  v0.3.0  66134880ebda2b2b1d4edf7733826aaf19a7cd49
+package  star  https://github.com/andrecorugda/star-burxt  v0.4.0  6cdd7cff113873eadc458b988d48e887fed54b7a

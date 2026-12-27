@@ -56,8 +56,12 @@ pure function hash_param(hash: String, name: String) -> String allocates {
     return "";
 }
 
-function share_link(origin: String, lang: String, source: String, values: String) -> String allocates {
+function share_link(origin: String, lang: String, source: String, values: String, files: String) -> String allocates {
     let mutable link: String = origin + "/#lang=" + lang + "&src=" + share_pack(source);
+    // A project's other files ride along as one packed JSON object, `{"files":[{path,text}...]}`.
+    if len(files) > 0 {
+        link = link + "&files=" + share_pack(files);
+    }
     if lang == "bmx" && len(string_trim(values)) > 0 {
         link = link + "&vals=" + share_pack(values);
     }

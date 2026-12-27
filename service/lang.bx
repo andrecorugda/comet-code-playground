@@ -52,16 +52,23 @@ class Diag {
     end_column: Int,
     byte_start: Int,
     byte_end: Int,
+    // The project file this is about, `""` for the main file. Paths are the project's own, as the
+    // visitor named them: `domain/account.bx`.
+    file: String,
 }
 
 pure function diag(severity: String, message: String, line: Int, column: Int, end_line: Int,
         end_column: Int) -> Diag {
     return Diag { severity: severity, message: message, line: line, column: column,
-        end_line: end_line, end_column: end_column, byte_start: 0 - 1, byte_end: 0 - 1 };
+        end_line: end_line, end_column: end_column, byte_start: 0 - 1, byte_end: 0 - 1, file: "" };
 }
 
 pure function diag_json(d: Diag) -> String allocates {
-    return "\{\"severity\":" + q(d.severity) + ",\"message\":" + q(d.message)
+    let mutable file: String = "";
+    if len(d.file) > 0 {
+        file = "\"file\":" + q(d.file) + ",";
+    }
+    return "\{" + file + "\"severity\":" + q(d.severity) + ",\"message\":" + q(d.message)
         + ",\"line\":" + to_string(d.line) + ",\"column\":" + to_string(d.column)
         + ",\"endLine\":" + to_string(d.end_line) + ",\"endColumn\":" + to_string(d.end_column) + "\}";
 }
@@ -173,6 +180,133 @@ function ms_since(started: Int) -> Int touches clock {
 // The path is what lies between the FIRST and the LAST quote on the line — the compiler's own reading
 // — so `use "std/a.bx" "x"` is judged as the path `std/a.bx" "x`, and refused.
 
+// ---- a project: the main file and the visitor's own files ----------------------------------------
+//
+// **A program larger than one file**, because the shape worth showing in Burxt is the shape of a real
+// application: `domain/`, `ports/`, `adapters/`, `services/`, a composition root. Andre (2026-12-27):
+// "they might want to see how my stack works with folders, dependency injection ... to build complex
+// SOLID principle apps". The main file stays `source`; every other file arrives as a ProjectFile.
+//
+// **Imports between them are judged here, as strings, before the compiler sees anything.** A `use` is
+// allowed when it names the standard library or, resolved from the importing file's folder exactly as
+// the compiler resolves it, one of THIS project's files. Nothing else exists to resolve to: the files are
+// written by comet into a fresh directory, so no symlink and no host path can be reached, and `..` that
+// climbs above the project is refused rather than followed.
+// `ProjectFile`, `folder_of` and `write_project` live in sandbox.bx, which stages a run's folder.
+
+const PROJECT_FILES_MAX: Int = 32;
+const PROJECT_BYTES_MAX: Int = 262144;
+const PROJECT_DEPTH_MAX: Int = 4;
+
+// One folder or file name: letters, digits, `_`, `-` and `.`, not starting with `.`.
+pure function project_name_ok(name: String) -> Bool {
+    if len(name) == 0 || len(name) > 64 || byte_at(name, 0) == 46 {
+        return false;
+    }
+    let mutable i: Int = 0;
+    while i < len(name) {
+        let b: Int = byte_at(name, i);
+        let ok: Bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95 || b == 45 || b == 46;
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// `domain/account.bx`: relative, at most four deep, every part a plain name, a `.bx` file.
+pure function project_path_ok(path: String) -> Bool allocates {
+    if len(path) == 0 || len(path) > 200 || !string_ends_with(path, ".bx") {
+        return false;
+    }
+    let parts: [String] = string_split(path, "/");
+    if len(parts) > PROJECT_DEPTH_MAX {
+        return false;
+    }
+    for part in parts {
+        if !project_name_ok(part) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pure function project_has(files: [ProjectFile], path: String) -> Bool {
+    for f in files {
+        if f.path == path {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Why these files cannot be a project, or `""`. `main` is the main file's name, which no other file
+// may take.
+pure function project_why(files: [ProjectFile], main: String) -> String allocates {
+    if len(files) > PROJECT_FILES_MAX {
+        return "a project holds at most " + to_string(PROJECT_FILES_MAX) + " files besides the main one";
+    }
+    let mutable bytes: Int = 0;
+    let mutable seen: [String] = [];
+    for f in files {
+        if !project_path_ok(f.path) {
+            return "`" + f.path + "` is not a file name comet keeps: use folders and names of letters,"
+                + " digits, `_`, `-` and `.`, at most " + to_string(PROJECT_DEPTH_MAX)
+                + " deep, ending `.bx` — `domain/account.bx`";
+        }
+        if f.path == main {
+            return "`" + main + "` is the main file, so another file cannot take its name";
+        }
+        for other in seen {
+            if other == f.path {
+                return "`" + f.path + "` is in the project twice";
+            }
+        }
+        let k: Int = push(seen, f.path);
+        bytes += len(f.text);
+    }
+    if bytes > PROJECT_BYTES_MAX {
+        return "the project's files are over 256 KiB together, which is as large as the playground takes";
+    }
+    return "";
+}
+
+
+// `relative`, read from `folder` the way the compiler reads a `use`, with `.` and `..` resolved; `""`
+// when it climbs above the project or is absolute.
+pure function project_resolve(folder: String, relative: String) -> String allocates {
+    if string_starts_with(relative, "/") {
+        return "";
+    }
+    let mutable joined: String = relative;
+    if len(folder) > 0 {
+        joined = folder + "/" + relative;
+    }
+    let mutable kept: [String] = [];
+    let parts: [String] = string_split(joined, "/");
+    for part in parts {
+        if part == ".." {
+            if len(kept) == 0 {
+                return "";
+            }
+            let mutable shorter: [String] = [];
+            let mutable i: Int = 0;
+            while i < len(kept) - 1 {
+                let a: Int = push(shorter, kept[i]);
+                i += 1;
+            }
+            kept = shorter;
+        } else {
+            if part != "." && len(part) > 0 {
+                let b: Int = push(kept, part);
+            }
+        }
+    }
+    return string_join(kept, "/");
+}
+
 pure function is_import_space(b: Int) -> Bool {
     return b == 32 || b == 9 || b == 11 || b == 12 || b == 13 || b >= 128;
 }
@@ -201,6 +335,14 @@ pure function import_allowed(path: String) -> Bool {
 
 // Every import line that is not an allowed one, as a diagnostic on that line.
 pure function import_refusals(source: String) -> [Diag] allocates {
+    let none: [ProjectFile] = [];
+    return import_refusals_from(source, "", "", none);
+}
+
+// The same, for a file of a project: `from` is the importing file's path (`""` for the main file) and
+// `folder` the folder its imports resolve from. A `use` naming one of `files` is allowed.
+pure function import_refusals_from(source: String, from: String, folder: String, files: [ProjectFile])
+        -> [Diag] allocates {
     let mutable out: [Diag] = [];
     let mutable start: Int = 0;
     let n: Int = len(source);
@@ -231,14 +373,23 @@ pure function import_refusals(source: String) -> [Diag] allocates {
             if first >= 0 && last > first {
                 path = substring(line, first + 1, last - first - 1);
             }
-            if !import_allowed(path) {
+            let mine: Bool = len(files) > 0 && len(path) > 0
+                && project_has(files, project_resolve(folder, path));
+            if !import_allowed(path) && !mine {
                 let mutable shown: String = path;
                 if len(shown) == 0 {
                     shown = string_trim(line);
                 }
-                let added: Int = push(out, diag_at(source, "error",
-                    "only the standard library can be imported here — `use \"std/<name>.bx\";`."
-                    + " `" + shown + "` is not one, so it was not read", i, stop - i));
+                let mutable told: String = "only the standard library can be imported here — `use \"std/<name>.bx\";`."
+                    + " `" + shown + "` is not one, so it was not read";
+                if len(files) > 0 {
+                    told = "only the standard library and this project's own files can be imported —"
+                        + " `use \"std/<name>.bx\";` or a path to one of your files, from this file's folder."
+                        + " `" + shown + "` is neither, so it was not read";
+                }
+                let mutable refused: Diag = diag_at(source, "error", told, i, stop - i);
+                refused.file = from;
+                let added: Int = push(out, refused);
             }
         }
         start = stop + 1;
@@ -259,7 +410,8 @@ pure function json_int_or(value: Json, fallback: Int) -> Int {
 // file is written into a private 0700 directory, and the compiler runs with that directory as its
 // working directory so every diagnostic names `main.bx` — a diagnostic naming any other file came
 // from somewhere this source reached, and is placed on line 1 with the file named, never dropped.
-function burxt_diags(source: String) -> [Diag] touches commands, files, input, clock {
+function burxt_diags(source: String, project: [ProjectFile]) -> [Diag]
+        touches commands, files, input, clock {
     let mutable out: [Diag] = [];
     match file_temp_directory("comet-check") {
         None => {
@@ -269,11 +421,12 @@ function burxt_diags(source: String) -> [Diag] touches commands, files, input, c
         }
         Some(dir) => {
             let wrote: Int = file_write(dir + "/main.bx", source);
+            let placed: Bool = write_project(dir, project);
             let ran: Capture = os_capture_status("cd " + quoted(dir) + " && ulimit -v "
                 + to_string(CHECK_MEMORY_KB) + " && exec timeout " + to_string(CHECK_SECONDS)
                 + " burxt check main.bx --json");
-            let gone: Bool = file_delete(dir + "/main.bx");
-            let gone_dir: Bool = file_remove_directory(dir);
+            // `dir` came from `file_temp_directory`: fresh, private, never built from what a visitor sent.
+            let gone: Capture = os_capture_status("rm -rf " + quoted(dir));
             if ran.code == 124 {
                 let added: Int = push(out, diag("error", "the compiler took longer than "
                     + to_string(CHECK_SECONDS) + " s on this program and was stopped", 1, 1, 1, 2));
@@ -292,7 +445,18 @@ function burxt_diags(source: String) -> [Diag] touches commands, files, input, c
                                 severity = "error";
                             }
                             let message: String = text_of(field_of(value, "message"));
-                            if file == "main.bx" || len(file) == 0 {
+                            // The compiler names a file as it reached it: `domain/../ports/store.bx`.
+                            let own: String = project_resolve("", file);
+                            if file != "main.bx" && len(file) > 0 && project_has(project, own) {
+                                let added: Int = push(out, Diag {
+                                    severity: severity, message: message,
+                                    line: json_int_or(field_of(value, "line"), 1),
+                                    column: json_int_or(field_of(value, "column"), 1),
+                                    end_line: json_int_or(field_of(value, "endLine"), 1),
+                                    end_column: json_int_or(field_of(value, "endColumn"), 2),
+                                    byte_start: 0 - 1, byte_end: 0 - 1, file: own,
+                                });
+                            } else if file == "main.bx" || len(file) == 0 {
                                 let added: Int = push(out, Diag {
                                     severity: severity, message: message,
                                     line: json_int_or(field_of(value, "line"), 1),
@@ -300,7 +464,7 @@ function burxt_diags(source: String) -> [Diag] touches commands, files, input, c
                                     end_line: json_int_or(field_of(value, "endLine"), 1),
                                     end_column: json_int_or(field_of(value, "endColumn"), 2),
                                     byte_start: json_int_or(field_of(value, "byteStart"), 0 - 1),
-                                    byte_end: json_int_or(field_of(value, "byteEnd"), 0 - 1),
+                                    byte_end: json_int_or(field_of(value, "byteEnd"), 0 - 1), file: "",
                                 });
                             } else {
                                 let added: Int = push(out, diag(severity, "in " + file + ": " + message,
@@ -324,12 +488,24 @@ function burxt_diags(source: String) -> [Diag] touches commands, files, input, c
     }
 }
 
-function check_burxt(source: String) -> [Diag] touches commands, files, input, clock {
-    let refused: [Diag] = import_refusals(source);
+// The import refusals of every file in the project, the main one included, each on its own file.
+pure function project_refusals(source: String, project: [ProjectFile]) -> [Diag] allocates {
+    let mutable out: [Diag] = import_refusals_from(source, "", "", project);
+    for f in project {
+        let found: [Diag] = import_refusals_from(f.text, f.path, folder_of(f.path), project);
+        for d in found {
+            let added: Int = push(out, d);
+        }
+    }
+    return out;
+}
+
+function check_burxt(source: String, project: [ProjectFile]) -> [Diag] touches commands, files, input, clock {
+    let refused: [Diag] = project_refusals(source, project);
     if len(refused) > 0 {
         return refused;
     }
-    return burxt_diags(source);
+    return burxt_diags(source, project);
 }
 
 // ---- bmx ----------------------------------------------------------------------------------------
@@ -388,6 +564,11 @@ function parse_bindings(text: String) -> Bindings {
         }
     }
 }
+
+//
+// `named`, when not "", is a file the container's name is written to before it starts, so another
+// process can `docker kill` it — which is how a visitor cancels a run.
+
 
 pure function bound(values: [Binding], name: String) -> Bool {
     let mutable i: Int = 0;
@@ -506,7 +687,7 @@ pure function diags_of_lines(text: String) -> [Diag] allocates {
             let added: Int = push(out, Diag { severity: f[0], message: f[7],
                 line: string_to_int(f[1], 1), column: string_to_int(f[2], 1),
                 end_line: string_to_int(f[3], 1), end_column: string_to_int(f[4], 2),
-                byte_start: string_to_int(f[5], 0), byte_end: string_to_int(f[6], 0) });
+                byte_start: string_to_int(f[5], 0), byte_end: string_to_int(f[6], 0), file: "" });
         }
         i += 1;
     }
@@ -663,7 +844,8 @@ pure function star_mapped(source: String, generated: String, d: Diag) -> Diag {
 
 class StarChecked { diags: [Diag], code: String }
 
-function check_star_full(source: String) -> StarChecked touches commands, files, input, clock {
+function check_star_full(source: String, project: [ProjectFile]) -> StarChecked
+        touches commands, files, input, clock {
     let mutable out: [Diag] = [];
     let generated: Generated = star_generated(source);
     if !generated.ok {
@@ -671,9 +853,15 @@ function check_star_full(source: String) -> StarChecked touches commands, files,
     }
     // The `===bx` section's imports are hoisted into the generated file, so the allowlist is applied to
     // what the compiler will actually read, and each refusal is placed on the document's own `use` line.
-    let refused: [Diag] = import_refusals(generated.code);
+    let mutable refused: [Diag] = import_refusals_from(generated.code, "", "", project);
+    for f in project {
+        let found: [Diag] = import_refusals_from(f.text, f.path, folder_of(f.path), project);
+        for d in found {
+            let added: Int = push(refused, d);
+        }
+    }
     if len(refused) > 0 {
-        let mine: [Diag] = import_refusals(source);
+        let mine: [Diag] = project_refusals(source, project);
         if len(mine) > 0 {
             return StarChecked { diags: mine, code: generated.code };
         }
@@ -684,10 +872,14 @@ function check_star_full(source: String) -> StarChecked touches commands, files,
         }
         return StarChecked { diags: out, code: generated.code };
     }
-    let judged: [Diag] = burxt_diags(generated.code);
+    let judged: [Diag] = burxt_diags(generated.code, project);
     let mutable j: Int = 0;
     while j < len(judged) {
-        let added: Int = push(out, star_mapped(source, generated.code, judged[j]));
+        if len(judged[j].file) > 0 {
+            let own: Int = push(out, judged[j]);
+        } else {
+            let added: Int = push(out, star_mapped(source, generated.code, judged[j]));
+        }
         j += 1;
     }
     return StarChecked { diags: out, code: generated.code };
@@ -700,7 +892,8 @@ pure function language_ok(lang: String) -> Bool {
 }
 
 // The CheckResult for `source`, as JSON, without recording anything.
-function check_only(lang: String, source: String, bindings: String, has_bindings: Bool) -> String
+function check_only(lang: String, source: String, bindings: String, has_bindings: Bool,
+        project: [ProjectFile]) -> String
         touches commands, files, input, clock {
     let started: Int = micros();
     let mutable ds: [Diag] = [];
@@ -710,13 +903,13 @@ function check_only(lang: String, source: String, bindings: String, has_bindings
         return check_json(false, 0, ds);
     }
     if lang == "burxt" {
-        ds = check_burxt(source);
+        ds = check_burxt(source, project);
     }
     if lang == "bmx" {
         ds = check_bmx_isolated(source, bindings, has_bindings);
     }
     if lang == "star" {
-        let checked: StarChecked = check_star_full(source);
+        let checked: StarChecked = check_star_full(source, project);
         ds = checked.diags;
     }
     return check_json(!has_error(ds), ms_since(started), ds);
@@ -733,7 +926,7 @@ function check_only(lang: String, source: String, bindings: String, has_bindings
 // agent's edit is reviewed against what the visitor last had working without either of them asking.
 // A clean check then becomes that version.
 function check_source(store: Store, lang: String, source: String, bindings: String, has_bindings: Bool,
-        workspace: String, by: String, baseline: String, has_baseline: Bool) -> String
+        workspace: String, by: String, baseline: String, has_baseline: Bool, project: [ProjectFile]) -> String
         touches commands, files, input, clock, network {
     let mutable turn: Int = checker_acquire(store, CHECKS_AT_ONCE);
     let mutable waited: Int = 0;
@@ -746,16 +939,16 @@ function check_source(store: Store, lang: String, source: String, bindings: Stri
         return error_json("busy — every checker is in use, try again in a moment");
     }
     let answer: String = check_held(store, lang, source, bindings, has_bindings, workspace, by, baseline,
-        has_baseline);
+        has_baseline, project);
     let released: Bool = unlock(turn);
     return answer;
 }
 
 // `check_source` once it holds a checker.
 function check_held(store: Store, lang: String, source: String, bindings: String, has_bindings: Bool,
-        workspace: String, by: String, baseline: String, has_baseline: Bool) -> String
+        workspace: String, by: String, baseline: String, has_baseline: Bool, project: [ProjectFile]) -> String
         touches commands, files, input, clock, network {
-    let result: String = check_only(lang, source, bindings, has_bindings);
+    let result: String = check_only(lang, source, bindings, has_bindings, project);
     let clean: Bool = string_starts_with(result, "\{\"ok\":true");
     let mutable against: String = "";
     let mutable base: String = baseline;
@@ -1217,11 +1410,12 @@ function absolute(path: String) -> String touches files {
     }
 }
 
-function run_burxt(store: Store, source: String, workspace: String, run_id: String) -> RunResult
+function run_burxt(store: Store, source: String, project: [ProjectFile], workspace: String, run_id: String)
+        -> RunResult
         touches commands, files, input, clock {
     let started: Int = micros();
     let mutable r: RunResult = run_result("burxt");
-    let ds: [Diag] = check_burxt(source);
+    let ds: [Diag] = check_burxt(source, project);
     r.diagnostics = ds;
     if has_error(ds) {
         r.stderr = "the program did not compile, so it was not run — the problems are marked in the editor";
@@ -1245,7 +1439,7 @@ function run_burxt(store: Store, source: String, workspace: String, run_id: Stri
     if workspace_exists(store, workspace) {
         assets = absolute(workspace_dir(store, workspace) + "/assets");
     }
-    let staged: Staged = run_staged(d, reference, source, assets, "", "",
+    let staged: Staged = run_staged(d, reference, source, project, assets, "", "",
         run_dir(store, run_id) + "/container");
     r.stdout = staged.outcome.stdout;
     r.stderr = staged.outcome.stderr;
@@ -1287,11 +1481,12 @@ pure function preview_page(has_css: Bool) -> String allocates {
         + "</script>\n</html>\n";
 }
 
-function run_star(store: Store, source: String, workspace: String, run_id: String) -> RunResult
+function run_star(store: Store, source: String, project: [ProjectFile], workspace: String, run_id: String)
+        -> RunResult
         touches commands, files, input, clock {
     let started: Int = micros();
     let mutable r: RunResult = run_result("star");
-    let checked: StarChecked = check_star_full(source);
+    let checked: StarChecked = check_star_full(source, project);
     r.diagnostics = checked.diags;
     r.generated = checked.code;
     if has_error(checked.diags) {
@@ -1328,7 +1523,7 @@ function run_star(store: Store, source: String, workspace: String, run_id: Strin
     }
     let d: Declaration = read_declaration(ENVIRONMENTS + "/star.json");
     let out: String = run_dir(store, run_id);
-    let staged: Staged = run_staged(d, reference, source, "", "out", absolute(out), out + "/container");
+    let staged: Staged = run_staged(d, reference, source, project, "", "out", absolute(out), out + "/container");
     r.ms = staged.outcome.ms;
     r.timed_out = staged.outcome.timed_out;
     r.exit = staged.outcome.exit;
@@ -1356,16 +1551,16 @@ function run_star(store: Store, source: String, workspace: String, run_id: Strin
 // into the run's directory — a reader sees no result or a complete one — and records the run as an
 // Event when a workspace is named.
 function perform_run(store: Store, run_id: String, lang: String, source: String, bindings: String,
-        workspace: String, by: String) -> String touches commands, files, input, clock, network {
+        workspace: String, by: String, project: [ProjectFile]) -> String touches commands, files, input, clock, network {
     let mutable r: RunResult = run_result(lang);
     if lang == "bmx" {
         r = run_bmx(store, source, bindings, workspace);
     }
     if lang == "burxt" {
-        r = run_burxt(store, source, workspace, run_id);
+        r = run_burxt(store, source, project, workspace, run_id);
     }
     if lang == "star" {
-        r = run_star(store, source, workspace, run_id);
+        r = run_star(store, source, project, workspace, run_id);
     }
     let body: String = run_json(r);
     let saved: Bool = write_atomically(run_dir(store, run_id) + "/result.json", body);
@@ -1421,7 +1616,7 @@ pure function needs_sandbox(lang: String) -> Bool {
 // `timeout_ms`, enforced from outside by `timeout` — bounds the run itself. Records the run as an
 // Event `by` the caller. Answers the Run JSON; a run that could not start says why in `stderr`.
 function run_and_wait(store: Store, lang: String, source: String, bindings: String, workspace: String,
-        limit_ms: Int, slots: Int, by: String) -> String touches commands, files, input, clock, network {
+        limit_ms: Int, slots: Int, by: String, project: [ProjectFile]) -> String touches commands, files, input, clock, network {
     let mutable r: RunResult = run_result(lang);
     if !language_ok(lang) {
         r.stderr = "unknown language `" + lang + "` — use burxt, bmx or star";
@@ -1451,7 +1646,7 @@ function run_and_wait(store: Store, lang: String, source: String, bindings: Stri
         r.stderr = "the server could not record this run — try again";
         return run_json(r);
     }
-    let body: String = perform_run(store, id, lang, source, bindings, workspace, by);
+    let body: String = perform_run(store, id, lang, source, bindings, workspace, by, project);
     let released: Bool = unlock(slot);
     return body;
 }

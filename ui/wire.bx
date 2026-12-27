@@ -109,7 +109,7 @@ pure function diag_of(d: Json) -> Diag {
     let mutable sev: String = jtext(d, "severity");
     if sev != "warning" { sev = "error"; }
     return Diag { sev: sev, msg: jtext(d, "message"), line: line, col: col,
-        end_line: jint(d, "endLine", line), end_col: jint(d, "endColumn", col) };
+        end_line: jint(d, "endLine", line), end_col: jint(d, "endColumn", col), file: jtext(d, "file") };
 }
 
 pure function diags_in(v: Json, name: String) -> [Diag] allocates {
@@ -129,6 +129,7 @@ pure function diags_json(diags: [Diag]) -> Json allocates {
         let e: Int = push(f, json_field("column", json_int(d.col)));
         let g: Int = push(f, json_field("endLine", json_int(d.end_line)));
         let h: Int = push(f, json_field("endColumn", json_int(d.end_col)));
+        if len(d.file) > 0 { let k: Int = push(f, json_field("file", json_text(d.file))); }
         let r: Int = push(rows, json_object(f));
     }
     return json_list(rows);
@@ -159,12 +160,40 @@ pure function assets_json(assets: [Asset]) -> Json allocates {
     return json_list(rows);
 }
 
+// ---- a project's other files ----------------------------------------------------------------------
+
+// One file of the visitor's project besides the main one: `domain/account.bx` and its text.
+class PFile { path: String, text: String }
+
+pure function pfiles_in(v: Json, name: String) -> [PFile] allocates {
+    let mutable out: [PFile] = [];
+    let items: [Json] = jlist(v, name);
+    for x in items {
+        let path: String = jtext(x, "path");
+        if len(path) > 0 { let a: Int = push(out, PFile { path: path, text: jtext(x, "text") }); }
+    }
+    return out;
+}
+
+pure function pfiles_json(files: [PFile]) -> Json allocates {
+    let mutable rows: [Json] = [];
+    for x in files {
+        let mutable f: [Field] = [];
+        let a: Int = push(f, json_field("path", json_text(x.path)));
+        let b: Int = push(f, json_field("text", json_text(x.text)));
+        let r: Int = push(rows, json_object(f));
+    }
+    return json_list(rows);
+}
+
 // ---- requests ------------------------------------------------------------------------------------
 
-pure function request_body(lang: String, source: String, bindings: String, ws: String) -> String allocates {
+pure function request_body(lang: String, source: String, files: [PFile], bindings: String, ws: String)
+        -> String allocates {
     let mutable f: [Field] = [];
     let a: Int = push(f, json_field("lang", json_text(lang)));
     let b: Int = push(f, json_field("source", json_text(source)));
+    if len(files) > 0 { let k: Int = push(f, json_field("files", pfiles_json(files))); }
     if lang == "bmx" && len(string_trim(bindings)) > 0 {
         let c: Int = push(f, json_field("bindings", json_text(bindings)));
     }
@@ -175,11 +204,12 @@ pure function request_body(lang: String, source: String, bindings: String, ws: S
 }
 
 // A check's review: what the edit changed about what the code promises (service/lang.bx, "review").
-pure function check_request(lang: String, source: String, bindings: String, ws: String, baseline: String)
-        -> String allocates {
+pure function check_request(lang: String, source: String, files: [PFile], bindings: String, ws: String,
+        baseline: String) -> String allocates {
     let mutable f: [Field] = [];
     let a: Int = push(f, json_field("lang", json_text(lang)));
     let b: Int = push(f, json_field("source", json_text(source)));
+    if len(files) > 0 { let k: Int = push(f, json_field("files", pfiles_json(files))); }
     if lang == "bmx" && len(string_trim(bindings)) > 0 {
         let c: Int = push(f, json_field("bindings", json_text(bindings)));
     }

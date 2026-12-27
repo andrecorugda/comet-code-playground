@@ -150,6 +150,14 @@ pure function mcp_source_schema() -> String allocates {
     return "\"source\":\{\"type\":\"string\",\"description\":\"The whole file, at most 64 KiB\"\}";
 }
 
+pure function mcp_files_schema() -> String allocates {
+    return "\"files\":\{\"type\":\"array\",\"description\":\"Optional, Burxt and star: the project's other"
+        + " files, each \{path, text\}. `source` is the main file; a path is relative, like domain/account.bx,"
+        + " and a file imports another from its own folder: use \\\"../ports/store.bx\\\";. At most 32 files,"
+        + " 256 KiB together\",\"items\":\{\"type\":\"object\",\"properties\":\{\"path\":\{\"type\":\"string\"\},"
+        + "\"text\":\{\"type\":\"string\"\}\},\"required\":[\"path\",\"text\"]\}\}";
+}
+
 pure function mcp_baseline_schema() -> String allocates {
     return "\"baseline\":\{\"type\":\"string\",\"description\":\"Optional: the version to review this one"
         + " against, as a whole file. Without it, the last version that checked clean in this workspace\"\}";
@@ -186,14 +194,15 @@ pure function mcp_tools() -> String allocates {
             + " `requires`, a new effect, a BMX value no longer shown), against `baseline` if given,"
             + " otherwise the last version that checked clean here. The visitor sees the check in their"
             + " editor.",
-            lang + "," + source + "," + bindings + "," + mcp_baseline_schema(), "\"language\",\"source\"",
+            lang + "," + source + "," + mcp_files_schema() + "," + bindings + "," + mcp_baseline_schema(),
+            "\"language\",\"source\"",
             false) + ","
         + mcp_tool("run", "Run code",
             "Run a whole file and wait for the result (up to about a minute). Burxt runs in a sandbox"
             + " with no network and a 10 s limit; BMX renders to HTML; a star component builds to an"
             + " interactive preview whose URL is returned. A file that does not compile comes back as"
             + " its problems, with isError. The visitor sees the code and the result.",
-            lang + "," + source + "," + bindings, "\"language\",\"source\"", false) + ","
+            lang + "," + source + "," + mcp_files_schema() + "," + bindings, "\"language\",\"source\"", false) + ","
         + mcp_tool("show", "Show code to the visitor",
             "Put code in the visitor's editor without checking or running it.",
             lang + "," + source, "\"language\",\"source\"", false) + ","
@@ -219,6 +228,10 @@ function mcp_diag_lines(ds: [Json]) -> String {
     let mutable i: Int = 0;
     while i < len(ds) {
         let d: Json = ds[i];
+        let file: String = text_of(field_of(d, "file"));
+        if len(file) > 0 {
+            out = out + file + " ";
+        }
         out = out + to_string(int_of(field_of(d, "line"), 1)) + ":" + to_string(int_of(field_of(d, "column"), 1))
             + "–" + to_string(int_of(field_of(d, "endLine"), 1)) + ":"
             + to_string(int_of(field_of(d, "endColumn"), 1)) + " " + text_of(field_of(d, "severity")) + ": "
@@ -274,7 +287,8 @@ function mcp_origin(ctx: Context, request: HttpRequest) -> String {
 
 // ---- the tools ------------------------------------------------------------------------------------
 
-class McpCode { ok: Bool, why: String, lang: String, source: String, bindings: String, has_bindings: Bool }
+class McpCode { ok: Bool, why: String, lang: String, source: String, bindings: String, has_bindings: Bool,
+    project: [ProjectFile] }
 
 // `language` and `source` (and `bindings`) from a tool's arguments, or the sentence saying what is wrong.
 function mcp_code_of(args: Json) -> McpCode {
@@ -293,20 +307,26 @@ function mcp_code_of(args: Json) -> McpCode {
         Number(n) => { }
         List(items) => { }
     }
+    let project: [ProjectFile] = project_of(field_of(args, "files"));
     if !language_ok(lang) {
         return McpCode { ok: false, why: "`language` must be \"burxt\", \"bmx\" or \"star\"", lang: lang,
-            source: source, bindings: bindings, has_bindings: has };
+            source: source, bindings: bindings, has_bindings: has, project: project };
     }
     if !mcp_has(args, "source") {
         return McpCode { ok: false, why: "`source` is missing: send the whole file as a string", lang: lang,
-            source: source, bindings: bindings, has_bindings: has };
+            source: source, bindings: bindings, has_bindings: has, project: project };
     }
     if len(source) > SOURCE_MAX_BYTES {
         return McpCode { ok: false, why: "the source is " + to_string(divide_floor(len(source), 1024))
             + " KiB, and the playground takes at most 64 KiB", lang: lang, source: source,
-            bindings: bindings, has_bindings: has };
+            bindings: bindings, has_bindings: has, project: project };
     }
-    return McpCode { ok: true, why: "", lang: lang, source: source, bindings: bindings, has_bindings: has };
+    let mutable why: String = project_why(project, main_name(lang));
+    if len(why) == 0 && lang == "bmx" && len(project) > 0 {
+        why = "a BMX document is one file, so it takes no `files`";
+    }
+    return McpCode { ok: len(why) == 0, why: why, lang: lang, source: source, bindings: bindings,
+        has_bindings: has, project: project };
 }
 
 function mcp_guide(ctx: Context, workspace: String, args: Json) -> String
@@ -373,7 +393,7 @@ function mcp_check(ctx: Context, request: HttpRequest, workspace: String, args: 
         has_baseline = len(baseline) <= SOURCE_MAX_BYTES;
     }
     let result: String = check_source(ctx.store, code.lang, code.source, code.bindings, code.has_bindings,
-        workspace, "agent", baseline, has_baseline);
+        workspace, "agent", baseline, has_baseline, code.project);
     let parsed: Json = mcp_json(result);
     let ds: [Json] = mcp_list(field_of(parsed, "diagnostics"));
     let ok: Bool = mcp_truth(field_of(parsed, "ok"));
@@ -399,7 +419,7 @@ function mcp_run(ctx: Context, request: HttpRequest, workspace: String, args: Js
             + to_string(wait) + "s", true);
     }
     let result: String = run_and_wait(ctx.store, code.lang, code.source, code.bindings, workspace,
-        MCP_SLOT_WAIT_MS, ctx.slots, "agent");
+        MCP_SLOT_WAIT_MS, ctx.slots, "agent", code.project);
     let r: Json = mcp_json(result);
     let ds: [Json] = mcp_list(field_of(r, "diagnostics"));
     let mutable text: String = "";

@@ -884,11 +884,38 @@ function run_source(d: Declaration, reference: String, source: String) -> Outcom
 // into `into` before the directory goes ("" to collect nothing).
 class Staged { outcome: Outcome }
 
-//
-// `named`, when not "", is a file the container's name is written to before it starts, so another
-// process can `docker kill` it — which is how a visitor cancels a run.
-function run_staged(d: Declaration, reference: String, source: String, assets: String, collect: String,
-        into: String, named: String) -> Staged allocates touches commands, files, input, clock {
+// ---- a project's files ----------------------------------------------------------------------------
+
+// One file of a visitor's project besides the main one: `domain/account.bx` and its text. The
+// names are judged (lang.bx, `project_why`) before anything here writes them.
+class ProjectFile { path: String, text: String }
+
+// The folder a project path is in, `""` at the top.
+pure function folder_of(path: String) -> String allocates {
+    let slash: Int = string_rfind(path, "/");
+    if slash < 0 {
+        return "";
+    }
+    return substring(path, 0, slash);
+}
+
+// Every file of the project into `dir`, folders made as needed. The paths passed `project_why`.
+function write_project(dir: String, project: [ProjectFile]) -> Bool touches commands, files, input {
+    let mutable ok: Bool = true;
+    for f in project {
+        let folder: String = folder_of(f.path);
+        if len(folder) > 0 {
+            let made: Capture = os_capture_status("mkdir -p " + quoted(dir + "/" + folder));
+        }
+        if file_write(dir + "/" + f.path, f.text) < 0 {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+function run_staged(d: Declaration, reference: String, source: String, project: [ProjectFile], assets: String,
+        collect: String, into: String, named: String) -> Staged allocates touches commands, files, input, clock {
     if !d.ok {
         return Staged { outcome: Outcome { ok: false, stdout: "", stderr: "", exit: 0 - 1, ms: 0,
             timed_out: false, why: d.why } };
@@ -909,7 +936,19 @@ function run_staged(d: Declaration, reference: String, source: String, assets: S
             let work: String = scratch + "/work";
             let made: Capture = os_capture_status("mkdir -p " + quoted(work + "/assets")
                 + " && chmod 0777 " + quoted(work));
-            let wrote: Int = file_write(work + "/" + d.file, source);
+            let mutable wrote: Int = file_write(work + "/" + d.file, source);
+            // The project's other files beside the main one, folders and all. For star they go into the
+            // build folder too, because the generated component is compiled from there and its `use`
+            // lines resolve from where it is.
+            if !write_project(work, project) {
+                wrote = 0 - 1;
+            }
+            if len(collect) > 0 && len(project) > 0 {
+                let collected: Capture = os_capture_status("mkdir -p " + quoted(work + "/" + collect));
+                if !write_project(work + "/" + collect, project) {
+                    wrote = 0 - 1;
+                }
+            }
             let mutable outcome: Outcome = Outcome { ok: false, stdout: "", stderr: "", exit: 0 - 1,
                 ms: 0, timed_out: false, why: "cannot stage the source for this run" };
             if made.code == 0 && wrote >= 0 {

@@ -1,0 +1,9 @@
+use "std/option.bx";
+use "../domain/account.bx";
+
+// What the services need from storage, and nothing more (Interface segregation).
+// Services depend on this, never on a concrete store (Dependency inversion).
+interface AccountStore {
+    function find(self, id: String) -> Option<Account>
+    function save(mutable self, account: Account) -> Int
+}

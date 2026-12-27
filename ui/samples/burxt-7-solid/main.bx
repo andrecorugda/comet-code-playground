@@ -1,0 +1,50 @@
+// A layered app across five folders, the way a real one is built. Open the files on the left:
+//
+//   domain/      the model and its rules            (one reason to change)
+//   ports/       what the services need: interfaces (depend on abstractions)
+//   adapters/    one way to store accounts          (swap it, nothing else changes)
+//   policies/    fees, a second interface           (open for extension, closed for change)
+//   services/    the use case, handed what it needs (dependency injection)
+//
+// No inheritance: Burxt composes with interfaces, and a class satisfies one exactly or the
+// program does not compile. Try it: give FreeUpTo in policies/fees.bx a different `on`
+// signature, or delete a `requires` in domain/account.bx and read "What changed".
+
+use "std/result.bx";
+use "adapters/memory.bx";
+use "policies/fees.bx";
+use "services/transfer.bx";
+
+// The composition root: the only place that names concrete classes. Swap the store
+// or the fee for any other implementation and nothing in services/ changes.
+let mutable memory: MemoryStore = MemoryStore { accounts: [] };
+let a: Int = memory.save(opened("A-1", "Ada", 120.00));
+let b: Int = memory.save(opened("G-7", "Grace", 30.00));
+let mutable store: dynamic AccountStore = memory;
+
+let flat: FlatFee = FlatFee { charge: 0.50 };
+let tiered: FreeUpTo = FreeUpTo { limit: 50.00, charge: 1.00 };
+let standard: dynamic Fee = flat;
+let promotion: dynamic Fee = tiered;
+
+function report(result: Result<String, String>) -> Int {
+    match result {
+        Ok(said) => { print("ok   " + said); }
+        Error(why) => { print("no   " + why); }
+    }
+    return 0;
+}
+
+function balance(store: dynamic AccountStore, id: String) -> String {
+    match store.find(id) {
+        None => { return id + ": no such account"; }
+        Some(x) => { return x.owner + " " + to_string(x.balance); }
+    }
+}
+
+let r1: Int = report(transfer(store, standard, "A-1", "G-7", 45.50));
+let r2: Int = report(transfer(store, promotion, "G-7", "A-1", 20.00));
+let r3: Int = report(transfer(store, promotion, "G-7", "A-1", 500.00));
+let r4: Int = report(transfer(store, standard, "A-1", "Z-9", 1.00));
+print(balance(store, "A-1"));
+print(balance(store, "G-7"));

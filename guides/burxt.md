@@ -1,13 +1,13 @@
 # Burxt — reference for writing programs in the playground
 
-Burxt is a small, strict, statically typed language (compiler 1.8.1). Its compiler **refuses** whole classes of
+Burxt is a small, strict, statically typed language (compiler 1.8.3). Its compiler **refuses** whole classes of
 mistakes (silent rounding of money, unhandled enum cases, missing effect declarations, writing to immutable
 things). Syntax resembles Rust/TypeScript only superficially: **do not guess — use the forms below.**
 Expect to iterate: the checker's error messages are written as advice and name the fix.
 
 ## Playground limits
 
-- Only `use "std/<name>.bx";` imports work (no other files). `use` lines go first, before any other code.
+- Imports: `use "std/<name>.bx";` for the standard library and, in a project of several files, a path to one of your own files, read from the importing file's folder: `use "../ports/store.bx";`. Nothing else is read. `use` lines go first, before any other code.
 - The program runs in a sandbox: **no network**, read-only filesystem (except where stated), **10 s time limit**.
 - Uploaded images are readable read-only at `/work/assets/<name>` (use `file_read_bytes`, see "Files and input").
 - Modules available: exactly those listed in "Standard library" below. There is no `png.bx`.
@@ -507,6 +507,56 @@ let a: Int = show(sq);
 ```
 
 For an existing class: `implement Shape for Book { function (self) area() -> Int { ... } }`.
+
+An interface method may return `Option<T>` or `Result<T, E>` (Burxt 1.8.2 and later). Build a variant with its
+enum's name, `return Option.Some(a);` and `return Option.None;`; a `match` names it bare, `Some(a) =>`.
+
+**A mutating method is called on a variable, never on a field.** `self.inner.bump()` is refused when `bump`
+takes `mutable self`. Copy the field into a variable, call, and write it back:
+
+```burxt-refused
+class Counter { n: Int }
+function (mutable self: Counter) bump() -> Int { self.n = self.n + 1; return self.n; }
+class Wrap { inner: Counter }
+function (mutable self: Wrap) bump() -> Int { return self.inner.bump(); }
+```
+
+```burxt
+class Counter { n: Int }
+function (mutable self: Counter) bump() -> Int { self.n = self.n + 1; return self.n; }
+class Wrap { inner: Counter, calls: Int }
+function (mutable self: Wrap) bump() -> Int {
+    self.calls = self.calls + 1;
+    let mutable inner: Counter = self.inner;
+    let r: Int = inner.bump();
+    self.inner = inner;
+    return r;
+}
+let mutable w: Wrap = Wrap { inner: Counter { n: 0 }, calls: 0 };
+let a: Int = w.bump();
+print(w.inner.n);
+```
+
+An interface value cannot be taken from a field (`let x: Store = self.store;` is refused), so an object that
+holds `dynamic Store` can call its read-only methods but not its `mutable self` ones. Pass the store to the
+function that needs it instead: dependency injection by parameter, which is what Burxt does well.
+
+## Projects: several files
+
+`check` and `run` take `files` beside `source`: `source` is the main file (`main.bx`), and each other file is
+`{path, text}` with a relative path. A file imports another from its own folder. A layered program:
+
+```text
+main.bx               use "adapters/memory.bx"; use "services/transfer.bx";  — wires the pieces
+domain/account.bx     class Account { ... } and the rules every account keeps
+ports/store.bx        use "../domain/account.bx";  interface AccountStore { ... }
+adapters/memory.bx    use "../ports/store.bx";  implement AccountStore for MemoryStore { ... }
+services/transfer.bx  use "../ports/store.bx";  function transfer(mutable store: dynamic AccountStore, ...)
+```
+
+Imports are one program: a declaration is visible everywhere once any file imports its file. Every file name
+is letters, digits, `_`, `-` and `.`, at most three folders deep (`a/b/c/file.bx`), ending `.bx`; at most 32 files besides the
+main one. A problem in another file comes back with that file's `path`.
 
 ## Generics
 

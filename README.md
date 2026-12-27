@@ -13,8 +13,16 @@ check and run code in your tab.
 - **star-burxt**: a component framework, like Svelte or Vue. **Run** builds it to WebAssembly and
   shows the live app.
 
-Each language starts with graded samples, from "Hello" to a small real app. Save your own as
-samples, add images to use in your code, and share a link to what you wrote.
+Each language starts with graded samples, from "Hello" to a small real app, listed in the Explorer
+for the language you picked. Save your own as samples, add images to use in your code, and share a
+link to what you wrote.
+
+**A Burxt or star program can be many files in folders**, the way a real one is built. The Explorer
+works like a desktop's file manager: right-click a file or folder to create, rename or delete it, add
+`.bx` files from your computer (or drop them on the editor), or download a file or the whole project
+as a zip. Renaming moves the imports with it, and a delete can be undone. The sample "A layered app:
+SOLID across folders" splits a bank transfer into domain, ports, adapters, policies and services,
+wired together by interfaces, with no inheritance.
 
 comet is itself built with what it teaches: the server is Burxt and the page is one star-burxt
 component. The only JavaScript on the page is star-burxt's own driver.
@@ -34,7 +42,7 @@ calls a model, so it costs the host nothing per visitor.
 
 ## Run it on your machine
 
-You need Burxt 1.8.1 or later (`burxt --version`), a C compiler, OpenSSL's development files, and
+You need Burxt 1.8.3 or later (`burxt --version`), a C compiler, OpenSSL's development files, and
 Docker for the Run button.
 
 ```sh
@@ -49,7 +57,7 @@ Checking works without Docker; only Run needs it. Press Enter to stop.
 ## Host it
 
 [`deploy/README.md`](deploy/README.md) takes a fresh Ubuntu 24.04 server to a public HTTPS comet,
-step by step: DNS, Burxt 1.8.1, a `comet` user, the sandbox images, a Let's Encrypt certificate
+step by step: DNS, Burxt 1.8.3, a `comet` user, the sandbox images, a Let's Encrypt certificate
 through certbot, a systemd unit, and the firewall. comet serves HTTPS itself (no nginx or Caddy) and
 picks up a renewed certificate without a restart.
 
@@ -59,8 +67,9 @@ What a public host needs, and has:
   capability dropped, a non-root user, and a hard time limit enforced from outside.
 - **Abuse limits per visitor:** checks, runs and uploads per minute, at most four sandboxes at once,
   64 KiB of source, 2 MB per image. Old workspaces are cleaned up after a day.
-- **Nothing of the host's leaks into an error:** a `use` line outside the standard library is
-  refused before the compiler can read it.
+- **Nothing of the host's leaks into an error:** a `use` line outside the standard library and the
+  project's own files is refused before the compiler can read it, and a path that climbs out of the
+  project is refused the same way.
 - **Idle connections cannot hold workers:** handshakes and requests are bounded by timeouts.
 
 ## How it is built

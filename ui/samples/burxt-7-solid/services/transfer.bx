@@ -1,0 +1,29 @@
+use "std/result.bx";
+use "../ports/store.bx";
+use "../policies/fees.bx";
+
+// The use case. It is handed its store and its fee (Dependency injection) and knows
+// only their interfaces, never which classes they are (Dependency inversion).
+function transfer(mutable store: dynamic AccountStore, fee: dynamic Fee,
+                  from: String, to: String, amount: Decimal<2>) -> Result<String, String>
+    requires amount > 0.00
+{
+    let cost: Decimal<2> = fee.on(amount);
+    match store.find(from) {
+        None => { return Result.Error("no account " + from); }
+        Some(a) => {
+            match store.find(to) {
+                None => { return Result.Error("no account " + to); }
+                Some(b) => {
+                    if a.balance < amount + cost {
+                        return Result.Error(a.owner + " has only " + to_string(a.balance));
+                    }
+                    let s1: Int = store.save(Account { id: a.id, owner: a.owner, balance: a.balance - amount - cost });
+                    let s2: Int = store.save(Account { id: b.id, owner: b.owner, balance: b.balance + amount });
+                    return Result.Ok("moved " + to_string(amount) + " from " + a.owner + " to " + b.owner
+                        + ", fee " + to_string(cost));
+                }
+            }
+        }
+    }
+}

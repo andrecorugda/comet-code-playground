@@ -1,0 +1,29 @@
+// The cart's rules, in plain Burxt, apart from how the cart looks. The component
+// imports this file, so the same rules can be tested, reused, or checked on a server.
+
+class Product { name: String, price: Decimal<2> }
+
+pure function catalogue() -> [Product] allocates {
+    return [
+        Product { name: "Notebook", price: 4.50 },
+        Product { name: "Fountain pen", price: 18.00 },
+        Product { name: "Ink, blue", price: 6.25 },
+    ];
+}
+
+pure function line_total(price: Decimal<2>, count: Int) -> Decimal<2>
+    requires count >= 0
+{
+    return price * count;
+}
+
+pure function cart_total(counts: [Int]) -> Decimal<2> allocates {
+    let products: [Product] = catalogue();
+    let mutable sum: Decimal<2> = 0.00;
+    let mutable i: Int = 0;
+    while i < len(products) && i < len(counts) {
+        sum = sum + line_total(products[i].price, counts[i]);
+        i += 1;
+    }
+    return sum;
+}

@@ -16,6 +16,8 @@ class Diag {
     col: Int,
     end_line: Int,
     end_col: Int,
+    // The project file this problem is in, `""` for the main file.
+    file: String,
 }
 
 class Piece {

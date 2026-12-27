@@ -1,0 +1,89 @@
+===bx
+use "std/string.bx";
+use "./logic/cart.bx";
+
+// A component in two files: this one says how the cart looks and what a click does;
+// logic/cart.bx holds the prices and the arithmetic. Open it on the left.
+
+class Model { counts: [Int] }
+class Row { key: String, name: String, price: String, count: String, line: String }
+
+enum Msg { Add(Int), Remove(Int) }
+
+pure function changed(m: Model, at: Int, by: Int) -> Model allocates {
+    let mutable counts: [Int] = [];
+    let mutable i: Int = 0;
+    while i < len(m.counts) {
+        let mutable n: Int = m.counts[i];
+        if i == at { n = n + by; }
+        if n < 0 { n = 0; }
+        let a: Int = push(counts, n);
+        i += 1;
+    }
+    return Model { counts: counts };
+}
+
+pure function update(msg: Msg, m: Model) -> Model allocates {
+    match msg {
+        Add(i) => { return changed(m, i, 1); }
+        Remove(i) => { return changed(m, i, 0 - 1); }
+    }
+}
+
+pure function rows(m: Model) -> [Row] allocates {
+    let products: [Product] = catalogue();
+    let mutable out: [Row] = [];
+    let mutable i: Int = 0;
+    while i < len(products) && i < len(m.counts) {
+        let p: Product = products[i];
+        let a: Int = push(out, Row { key: to_string(i), name: p.name, price: to_string(p.price),
+            count: to_string(m.counts[i]), line: to_string(line_total(p.price, m.counts[i])) });
+        i += 1;
+    }
+    return out;
+}
+
+pure function total(m: Model) -> String allocates {
+    return "Total " + to_string(cart_total(m.counts));
+}
+
+// The page keeps the state between clicks as text: the counts, comma-separated.
+pure function to_text(m: Model) -> String allocates {
+    let mutable parts: [String] = [];
+    for n in m.counts { let a: Int = push(parts, to_string(n)); }
+    return string_join(parts, ",");
+}
+
+function from_text(text: String) -> Model allocates {
+    let mutable counts: [Int] = [];
+    let parts: [String] = string_split(text, ",");
+    for part in parts { let a: Int = push(counts, string_to_int(part, 0)); }
+    while len(counts) < len(catalogue()) { let b: Int = push(counts, 0); }
+    return Model { counts: counts };
+}
+===
+
+===style.local
+.cart { font: 15px/1.5 system-ui, sans-serif; max-width: 26rem; margin: 1.5rem auto; }
+.row { display: grid; grid-template-columns: 1fr auto auto auto auto; gap: .6rem; align-items: center;
+       padding: .55rem 0; border-top: 1px solid #e8e8ed; }
+.row button { font: inherit; width: 2rem; height: 2rem; border: 0; border-radius: 8px; background: #f0f0f3; }
+.price, .line { color: #6e6e73; font-variant-numeric: tabular-nums; }
+.total { margin-top: .9rem; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+===
+
+:props: model: Model
+:!props:
+
+:div: class=cart
+    :for: r in rows(model) key r.key
+        :div: class=row
+            :span: child={r.name} :!span:
+            :span: class=price child={r.price} :!span:
+            :button: aria-label="One fewer" child="−" on:click=Msg.Remove(string_to_int(key, 0)) :!button:
+            :span: child={r.count} :!span:
+            :button: aria-label="One more" child="+" on:click=Msg.Add(string_to_int(key, 0)) :!button:
+        :!div:
+    :!for:
+    :p: class=total child={total(model)} :!p:
+:!div:

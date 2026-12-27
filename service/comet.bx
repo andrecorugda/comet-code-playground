@@ -5,8 +5,9 @@
 //     ./comet --port 8080 --workers 4 --data /var/lib/comet --web web --sandboxes 4
 //     ./comet --provision              # build every environment's sandbox image, then exit
 //
-//     # -lssl -lcrypto because std/tls.bx binds OpenSSL. Needs Burxt 1.8.1 or later: 1.8.0 ships
-//     # `tls_server_context`, and 1.8.1 makes std/json.bx linear (1.8.0's cost a worker 13.7 GB).
+//     # -lssl -lcrypto because std/tls.bx binds OpenSSL. Needs Burxt 1.8.3 or later: 1.8.0 ships
+//     # `tls_server_context`, 1.8.1 makes std/json.bx linear (1.8.0's cost a worker 13.7 GB), and
+//     # 1.8.3 compiles the SOLID sample, whose repository interface returns `Option<Account>`.
 //     ./comet --tls-cert /etc/letsencrypt/live/play.burxt-lang.org/fullchain.pem \
 //             --tls-key  /etc/letsencrypt/live/play.burxt-lang.org/privkey.pem \
 //             --domain play.burxt-lang.org --data /var/lib/comet
@@ -70,6 +71,8 @@ use "std/http.bx";
 use "std/net.bx";
 use "std/os.bx";
 use "std/tls.bx";
+use "std/cgi.bx";
+use "std/zip.bx";
 use "lang.bx";
 use "mcp.bx";
 
@@ -514,17 +517,98 @@ class Asked {
     bindings: String,
     has_bindings: Bool,
     workspace: String,
+    // The project's other files, as `"files": [\{"path", "text"\}]`; empty for a one-file program.
+    project: [ProjectFile],
+}
+
+// `"files"` of a request body: every entry with a text `path` and `text`. Shape only; `project_why`
+// judges the names and sizes.
+pure function project_of(value: Json) -> [ProjectFile] allocates {
+    let mutable out: [ProjectFile] = [];
+    match value {
+        List(items) => {
+            for item in items {
+                let added: Int = push(out, ProjectFile { path: text_of(field_of(item, "path")),
+                    text: text_of(field_of(item, "text")) });
+            }
+        }
+        Null => { } Truth(b) => { } Number(n) => { } Text(t) => { } Object(f) => { }
+    }
+    return out;
+}
+
+// The main file's name in each language, which no other file of a project may take.
+pure function main_name(lang: String) -> String {
+    if lang == "star" { return "Component.sbmx"; }
+    if lang == "bmx" { return "main.bmx"; }
+    return "main.bx";
 }
 
 // `{"lang", "source", "bindings"?, "workspace"?}` (and, for a check only, `"baseline"?`, read by
 // `api_check`: the source to review this one against). `bindings` is JSON TEXT per the contract; an object
 // is accepted too and rendered back to text, because refusing a caller for sending the JSON itself
 // instead of a string holding it would be pedantry nobody benefits from.
+// **A download is the visitor's own code coming back to them as a file**, so it is judged exactly as
+// a check is (the same language, size and file-name rules) and nothing is stored or run. It is a form
+// POST rather than JSON because a form is what a page can send and then have the browser SAVE the
+// answer: `Content-Disposition: attachment` with a name, which no `data:` link can give reliably.
+//
+//     request = {"lang", "source", "files"}   (a check's body)
+//     what    = "*" for the whole project as a zip, "" for the main file, or one file's path
+function api_download(request: HttpRequest) -> HttpResponse {
+    let mutable body: String = "";
+    let mutable what: String = "";
+    match cgi_params(request.body) {
+        None => { return refusal(400, "the form could not be read"); }
+        Some(params) => {
+            match cgi_param(params, "request") { None => { } Some(v) => { body = v; } }
+            match cgi_param(params, "what") { None => { } Some(v) => { what = v; } }
+        }
+    }
+    let asked: Asked = asked_of(body);
+    if !asked.ok {
+        return refusal(400, asked.why);
+    }
+    if len(asked.source) > SOURCE_MAX_BYTES {
+        return refusal(413, "the source is over 64 KiB, which is as large as the playground keeps");
+    }
+    let main: String = main_name(asked.lang);
+    if what == "*" {
+        let mutable entries: [ZipEntry] = [];
+        let a: Int = push(entries, zip_entry_text(main, asked.source));
+        for f in asked.project {
+            let b: Int = push(entries, zip_entry_text(f.path, f.text));
+        }
+        let mutable out: [Int] = [];
+        let n: Int = zip_into_method(out, entries, true);
+        return attachment(from_bytes(out), "application/zip", "comet-" + asked.lang + "-project.zip");
+    }
+    if len(what) == 0 || what == main {
+        return attachment(asked.source, "text/plain; charset=utf-8", main);
+    }
+    for f in asked.project {
+        if f.path == what {
+            let parts: [String] = string_split(f.path, "/");
+            return attachment(f.text, "text/plain; charset=utf-8", parts[len(parts) - 1]);
+        }
+    }
+    return refusal(404, "`" + what + "` is not one of the project's files");
+}
+
+// `name` is a main file's fixed name or the last part of a path `project_why` has already judged
+// (letters, digits, `_`, `-`, `.`), so it needs no quoting beyond the quotes themselves.
+function attachment(body: String, kind: String, name: String) -> HttpResponse {
+    let r: HttpResponse = http_response(200, kind, body);
+    let d: HttpResponse = http_with_header(r, "Content-Disposition", "attachment; filename=\"" + name + "\"");
+    return http_with_header(d, "Cache-Control", "no-store");
+}
+
 function asked_of(body: String) -> Asked {
     match json_parse(body) {
         Error(bad) => {
+            let none: [ProjectFile] = [];
             return Asked { ok: false, why: "the body is not JSON: " + bad, lang: "", source: "",
-                bindings: "", has_bindings: false, workspace: "" };
+                bindings: "", has_bindings: false, workspace: "", project: none };
         }
         Ok(value) => {
             let lang: String = text_of(field_of(value, "lang"));
@@ -540,12 +624,18 @@ function asked_of(body: String) -> Asked {
                 Number(n) => { }
                 List(items) => { }
             }
+            let project: [ProjectFile] = project_of(field_of(value, "files"));
             if !language_ok(lang) {
                 return Asked { ok: false, why: "`lang` must be \"burxt\", \"bmx\" or \"star\"", lang: lang,
-                    source: source, bindings: bindings, has_bindings: has, workspace: workspace };
+                    source: source, bindings: bindings, has_bindings: has, workspace: workspace,
+                    project: project };
             }
-            return Asked { ok: true, why: "", lang: lang, source: source, bindings: bindings,
-                has_bindings: has, workspace: workspace };
+            let mutable why: String = project_why(project, main_name(lang));
+            if len(why) == 0 && lang == "bmx" && len(project) > 0 {
+                why = "a BMX document is one file, so it takes no other files";
+            }
+            return Asked { ok: len(why) == 0, why: why, lang: lang, source: source, bindings: bindings,
+                has_bindings: has, workspace: workspace, project: project };
         }
     }
 }
@@ -626,7 +716,7 @@ function api_check(ctx: Context, request: HttpRequest) -> HttpResponse
         Error(bad) => { }
     }
     return json_answer(200, check_source(ctx.store, asked.lang, asked.source, asked.bindings,
-        asked.has_bindings, asked.workspace, "page", baseline, has_baseline));
+        asked.has_bindings, asked.workspace, "page", baseline, has_baseline, asked.project));
 }
 
 function api_run(ctx: Context, request: HttpRequest) -> HttpResponse
@@ -658,7 +748,7 @@ function api_run(ctx: Context, request: HttpRequest) -> HttpResponse
     if !needs_sandbox(asked.lang) {
         // BMX renders in this process in milliseconds, so the run is finished before the answer goes.
         let body: String = perform_run(ctx.store, id, asked.lang, asked.source, asked.bindings,
-            asked.workspace, "page");
+            asked.workspace, "page", asked.project);
         return json_answer(200, answer);
     }
     let child: Int = os_fork();
@@ -668,7 +758,7 @@ function api_run(ctx: Context, request: HttpRequest) -> HttpResponse
             let a: Bool = net_close(ctx.client);
             let b: Bool = net_close(ctx.server);
             let body: String = perform_run(ctx.store, id, asked.lang, asked.source, asked.bindings,
-                asked.workspace, "page");
+                asked.workspace, "page", asked.project);
             // The slot's lock is released when this process exits and its descriptor closes.
             exit(0);
         }
@@ -867,6 +957,12 @@ function route(ctx: Context, request: HttpRequest) -> HttpResponse
         r = http_with_header(r, "Access-Control-Allow-Headers", "content-type");
         r = http_with_header(r, "Access-Control-Max-Age", "86400");
         return r;
+    }
+    if path == "/api/download" {
+        if method != "POST" {
+            return refusal(405, "a download is a POST of a form with `request` (a check's JSON) and `what`");
+        }
+        return api_download(request);
     }
     if path == "/api/check" {
         if method != "POST" {

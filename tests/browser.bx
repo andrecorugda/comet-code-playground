@@ -297,6 +297,20 @@ function click(mutable cdp: Cdp, selector: String) -> Bool allocates touches net
     return true;
 }
 
+// A right click, as a mouse makes one: Chrome sends `contextmenu` on the release.
+function right_click(mutable cdp: Cdp, selector: String) -> Bool allocates touches network {
+    let at: String = centre(cdp, selector);
+    if len(at) == 0 { return false; }
+    let x: Int = xy(at, 0);
+    let y: Int = xy(at, 1);
+    let a: Int = mouse(cdp, "mouseMoved", x, y, 0);
+    let p: String = ",\"x\":" + to_string(x) + ",\"y\":" + to_string(y) + ",\"button\":\"right\",\"clickCount\":1\}";
+    // `buttons` is the set held down: without it Chrome sees a press of no button and opens no menu.
+    let b: Json = call(cdp, "Input.dispatchMouseEvent", "\{\"type\":\"mousePressed\",\"buttons\":2" + p);
+    let c: Json = call(cdp, "Input.dispatchMouseEvent", "\{\"type\":\"mouseReleased\"" + p);
+    return true;
+}
+
 // A key, down then up. `modifiers` is the protocol's bit set: 2 is Ctrl, 8 is Shift. `commands` are the
 // editing commands the key performs (a synthesized key performs none unless told, as Playwright tells it).
 function key(mutable cdp: Cdp, name: String, code: String, vk: Int, text: String, modifiers: Int,
@@ -712,6 +726,49 @@ let c23: Int = check(tally, n1 && doc_shown && contains(frame_doc, "<em>not thre
     "a BMX document nobody wrote as a sample renders in the Preview: headings, list, emphasis, link, quote",
     "switched: " + to_string(n1) + ", frame holds: " + clip(frame_doc));
 
+// ---- a project in folders: a file opens, a folder is renamed from its right-click menu and the
+// imports follow it, a deleted folder comes back with Undo -----------------------------------------
+// Samples follow the language: the SOLID one is a Burxt sample, so Burxt first.
+let pf0: Bool = click(cdp, ".seg .seg-btn:nth-child(1)")
+    && until(cdp, "document.querySelector('.app').className.includes('lang-burxt')", 3000);
+let pf1: Bool = pf0 && click(cdp, ".tools .btn.ghost")
+    && until(cdp, "!!document.querySelector('.sheet.samples .ex')", 2000);
+let pf2: String = look(cdp, "(() => \{ const e = [...document.querySelectorAll('.sheet.samples .ex')].find(b => b.textContent.includes('SOLID')); if (e) e.id = 'solid-sample'; return !!e; \})()");
+let pf3: Bool = click(cdp, "#solid-sample")
+    && until(cdp, "document.querySelectorAll('.tree .trow').length >= 11", 3000);
+let pf4: String = look(cdp, "(() => \{ const rows = [...document.querySelectorAll('.tree .trow')]; const f = rows.find(r => r.textContent.trim() === 'fees.bx'); const d = rows.find(r => r.textContent.trim() === 'policies'); if (f) f.id = 'fees-row'; if (d) d.id = 'policies-row'; return !!f && !!d; \})()");
+let pf5: Bool = click(cdp, "#fees-row")
+    && until(cdp, "document.querySelector('.ed').value.includes('interface Fee')", 3000);
+// Tagged again: the tree is redrawn when a file opens, and a redrawn row may be a new element.
+let pf5b: String = look(cdp, "(() => \{ const d = [...document.querySelectorAll('.tree .trow')].find(r => r.textContent.trim() === 'policies'); if (d) d.id = 'policies-row'; return !!d; \})()");
+let pf6: Bool = right_click(cdp, "#policies-row")
+    && until(cdp, "(document.querySelector('.ctx')?.textContent ?? '').includes('Rename Folder')", 2000);
+let pf7: String = look(cdp, "(() => \{ const b = [...document.querySelectorAll('.ctx button')].find(x => x.textContent.startsWith('Rename Folder')); if (b) b.id = 'rename-folder'; return !!b; \})()");
+let pf8: Bool = click(cdp, "#rename-folder")
+    && until(cdp, "document.activeElement === document.querySelector('.file-input')", 2000);
+let pf9: Int = key(cdp, "a", "KeyA", 65, "", 2, "\"selectAll\"");
+let pf10: Int = type_text(cdp, "pricing");
+let pf11: Int = key(cdp, "Enter", "Enter", 13, "\r", 0, "");
+let followed: Bool = until(cdp, "(document.querySelector('.toast')?.textContent ?? '').includes('Updated the imports in 2 files')", 3000)
+    && until(cdp, "[...document.querySelectorAll('.tree .trow')].some(r => r.textContent.trim() === 'pricing')", 2000)
+    && until(cdp, "!document.querySelector('.tree .trow.bad')", 5000);
+let pf12: String = look(cdp, "(() => \{ const d = [...document.querySelectorAll('.tree .trow')].find(r => r.textContent.trim() === 'pricing'); if (d) d.id = 'pricing-row'; return !!d; \})()");
+let pf13: Bool = right_click(cdp, "#pricing-row")
+    && until(cdp, "!!document.querySelector('.ctx button.danger')", 2000)
+    && click(cdp, ".ctx button.danger")
+    // A folder is deleted only after the glass dialog asks.
+    && until(cdp, "(document.querySelector('.file-sheet')?.textContent ?? '').includes('Delete “pricing/”?')", 2000)
+    && click(cdp, ".file-sheet .danger-btn");
+// What a visitor sees: the folder gone, and the files that imported from it marked as broken.
+let deleted_folder: Bool = until(cdp, "![...document.querySelectorAll('.tree .trow')].some(r => r.textContent.trim() === 'pricing') && !!document.querySelector('.tree .trow.bad')", 5000);
+let undone: Bool = click(cdp, "button.undo")
+    && until(cdp, "[...document.querySelectorAll('.tree .trow')].some(r => r.textContent.trim() === 'fees.bx') && !document.querySelector('.tree .trow.bad')", 5000);
+let c26: Int = check(tally, pf3 && pf5 && pf6 && pf8 && followed && deleted_folder && undone,
+    "a project in folders: a file opens, a folder renamed from its right-click menu takes its imports along, Undo brings a deleted folder back",
+    "opened: " + to_string(pf3) + ", file: " + to_string(pf5) + ", menu: " + to_string(pf6) + ", field: " + to_string(pf8)
+        + ", imports followed: " + to_string(followed) + ", deleted: " + to_string(deleted_folder) + ", undone: " + to_string(undone)
+        + ", toast: " + look(cdp, "document.querySelector('.toast')?.textContent ?? ''"));
+
 // An algorithm: typed into Burxt, run in the sandbox, and its output in the console.
 let ga1: Bool = click(cdp, ".seg .seg-btn:nth-child(1)")
     && until(cdp, "document.querySelector('.app').className.includes('lang-burxt')", 3000);
@@ -793,8 +850,8 @@ if tally.broken > 0 {
     print(to_string(tally.broken) + " of " + to_string(tally.ran) + " things wrong in the browser");
     exit(1);
 }
-if tally.ran + tally.skipped != 25 {
-    print("only " + to_string(tally.ran + tally.skipped) + " of 25 checks ran");
+if tally.ran + tally.skipped != 26 {
+    print("only " + to_string(tally.ran + tally.skipped) + " of 26 checks ran");
     exit(1);
 }
 if tally.skipped > 0 {
@@ -806,4 +863,4 @@ if tally.skipped > 0 {
         + " skipped because Docker does not answer here");
     exit(0);
 }
-print("25 checks in a real Chrome, by real clicks and keys: the playground works");
+print("26 checks in a real Chrome, by real clicks and keys: the playground works");

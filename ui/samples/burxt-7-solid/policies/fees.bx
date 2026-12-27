@@ -1,0 +1,20 @@
+// A second interface: how much a transfer costs. New pricing is a new class,
+// and no existing code changes (Open/closed). Every fee keeps the same promise,
+// so any one can stand in for another (Liskov substitution).
+interface Fee {
+    function on(self, amount: Decimal<2>) -> Decimal<2>
+}
+
+class FlatFee { charge: Decimal<2> }
+implement Fee for FlatFee {
+    function (self) on(amount: Decimal<2>) -> Decimal<2> { return self.charge; }
+}
+
+// Free for small amounts, a flat charge above the limit.
+class FreeUpTo { limit: Decimal<2>, charge: Decimal<2> }
+implement Fee for FreeUpTo {
+    function (self) on(amount: Decimal<2>) -> Decimal<2> {
+        if amount <= self.limit { return 0.00; }
+        return self.charge;
+    }
+}
