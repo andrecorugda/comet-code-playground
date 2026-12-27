@@ -19,12 +19,13 @@ the DNS record, and then sends you back here at step 2.
 
 - A server with a public IPv4 address, 2+ CPUs and 4+ GB RAM (sixteen workers, four sandboxes).
 - Somewhere to edit DNS for your domain.
-- **Burxt 1.9.0 or later.** 1.8.0 is the first release whose `std/tls.bx` can serve TLS
+- **Burxt 1.10.0 or later.** 1.8.0 is the first release whose `std/tls.bx` can serve TLS
   (`tls_server_context`), but its `std/json.bx` used quadratic memory on output with many newlines.
   One visitor's print loop took a worker to 13.7 GB, so 1.8.0 is not safe to expose; 1.8.1 fixed
   that, 1.8.3 lets an interface method return `Option<T>`, which the multi-file SOLID sample
-  needs. 1.9.0 ships `std/blackhole.bx`, which packs the page (`blackhole/build.bx`), and compiles
-  WebAssembly multiplication without a host call. Step 3 installs 1.9.0. Building comet against 1.7.0's library fails with `unknown type TlsServer`, and comet's own
+  needs. 1.9.0 shipped `std/blackhole.bx`, which packs the page (`blackhole/build.bx`), and compiles
+  WebAssembly multiplication without a host call; 1.10.0 moved Black Hole onto `[u8]`, which
+  `blackhole/build.bx` and `blackhole/open.bx` now use, so 1.9.x no longer builds them. Step 3 installs 1.10.0. Building comet against 1.7.0's library fails with `unknown type TlsServer`, and comet's own
   build says which release to install.
 
 ## 1. DNS `[not run here]`
@@ -50,7 +51,7 @@ sudo systemctl enable --now docker
 OpenSSL, because `std/tls.bx` binds it. No Rust and no LLVM: the Burxt release is a single binary
 with LLVM inside it. *(`apt-get install` was not run on a fresh server.)*
 
-## 3. Burxt 1.9.0
+## 3. Burxt 1.10.0
 
 The release is a tarball with the compiler and its standard library, checked against the release's
 own `SHA256SUMS`:
@@ -58,14 +59,14 @@ own `SHA256SUMS`:
 ```sh
 cd /tmp
 ARCH=$(uname -m)                            # x86_64, or aarch64 on ARM servers
-curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.9.0/burxt-1.9.0-linux-$ARCH.tar.gz
-curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.9.0/SHA256SUMS
+curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.10.0/burxt-1.10.0-linux-$ARCH.tar.gz
+curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.10.0/SHA256SUMS
 grep "linux-$ARCH.tar.gz" SHA256SUMS | sha256sum -c -      # must print: ... OK
-tar xzf burxt-1.9.0-linux-$ARCH.tar.gz
-cd burxt-1.9.0-linux-$ARCH
+tar xzf burxt-1.10.0-linux-$ARCH.tar.gz
+cd burxt-1.10.0-linux-$ARCH
 sudo cp burxt /usr/local/bin/
 sudo mkdir -p /usr/local/lib/burxt && sudo cp -r lib/* /usr/local/lib/burxt/
-burxt --version                             # burxt 1.9.0 — the Burxt compiler
+burxt --version                             # burxt 1.10.0 — the Burxt compiler
 ```
 
 The compiler finds its library in `/usr/local/lib/burxt`, beside `/usr/local/bin/burxt`, so neither

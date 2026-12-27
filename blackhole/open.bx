@@ -15,7 +15,7 @@ external function bh_refused(why: String) -> Int touches input;
 // Opens the file the page put at `bh_input()`: 0 when it wrote every byte to `bh_output()`, 1 when
 // it refused, having said why through `bh_refused`.
 function bh_open(memory_limit: Int) -> Int touches input {
-    let file: [Int] = c_bytes_at(bh_input(), bh_input_size());
+    let file: [u8] = c_bytes_at(bh_input(), bh_input_size());
     match blackhole_unpack(file, memory_limit) {
         Error(why) => {
             let _r: Int = bh_refused(why);

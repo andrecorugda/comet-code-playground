@@ -9,6 +9,14 @@
 <meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#161618" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3CradialGradient id='g' cx='.38' cy='.38'%3E%3Cstop offset='0' stop-color='%23ffb48c'/%3E%3Cstop offset='.62' stop-color='%23e8512a'/%3E%3C/radialGradient%3E%3C/defs%3E%3Cpath d='M3 22 17 13' stroke='%23e8512a' stroke-opacity='.45' stroke-width='6' stroke-linecap='round'/%3E%3Ccircle cx='21' cy='11' r='8' fill='url(%23g)'/%3E%3C/svg%3E">
+<!-- Black Hole: start both downloads while the page is still being read, rather than after the
+     scripts below have loaded and asked for them. `crossorigin` makes these the same requests
+     `fetch` sends, so the browser uses them instead of downloading twice. -->
+<link rel="preload" href="playground.wasm.bh" as="fetch" crossorigin>
+<link rel="preload" href="blackhole.wasm" as="fetch" crossorigin>
+<link rel="modulepreload" href="blackhole.js">
+<link rel="modulepreload" href="app.js">
+<link rel="modulepreload" href="reconcile.js">
 <link rel="stylesheet" href="./comet.css">
 </head>
 <body>
@@ -20,24 +28,24 @@
 </div>
 <noscript><p class="noscript">comet runs its editor in your browser, so it needs JavaScript turned on.</p></noscript>
 <script type="module">
-  import { mount } from './app.js';
-  import { reconcile } from './reconcile.js';
   import { openBlackHole } from './blackhole.js';
 
   // The interface arrives packed by Black Hole (blackhole/build.bx): 162 KB instead of 315 KB of
-  // gzip, opened here by a 62 KB decoder written in Burxt. If anything about that fails — an old
+  // gzip, opened here by a 56 KB decoder written in Burxt. If anything about that fails — an old
   // browser, a refused file — the page loads the gzip copy instead, so a visitor never sees why.
-  let wasm;
-  try {
-    wasm = await openBlackHole(new URL('./blackhole.wasm', import.meta.url),
-                               new URL('./playground.wasm.bh', import.meta.url));
-  } catch (why) {
-    console.warn('Black Hole could not open the page, so it loads the gzip copy:', why.message);
-    wasm = new URL('./playground.wasm', import.meta.url);
-  }
+  //
+  // star's driver is imported after the decode has started rather than before, so the two
+  // overlap: the file opens while app.js and reconcile.js are still on their way.
+  const opening = openBlackHole(new URL('./blackhole.wasm', import.meta.url),
+                                new URL('./playground.wasm.bh', import.meta.url))
+    .catch((why) => {
+      console.warn('Black Hole could not open the page, so it loads the gzip copy:', why.message);
+      return new URL('./playground.wasm', import.meta.url);
+    });
+  const [{ mount }, { reconcile }] = await Promise.all([import('./app.js'), import('./reconcile.js')]);
 
   await mount({
-    wasm,
+    wasm: await opening,
     root: document.getElementById('root'),
     component: 'playground',
     reconcile,

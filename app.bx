@@ -43,7 +43,7 @@ function built(path: String, sources: String) -> Bool touches files, commands, i
         let said: String = made.output + made.errors;
         if string_contains(said, "tls_server_context") || string_contains(said, "TlsServer") {
             print_error("comet needs a Burxt whose std/tls.bx can serve TLS (tls_server_context),"
-                + " which Burxt 1.8.0 is the first to ship. Install Burxt 1.9.0 or later"
+                + " which Burxt 1.8.0 is the first to ship. Install Burxt 1.10.0 or later"
                 + " (deploy/README.md, step 3).");
         } else if string_contains(said, "lssl") || string_contains(said, "lcrypto") {
             print_error("comet links OpenSSL. Install its development files:"

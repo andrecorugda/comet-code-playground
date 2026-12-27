@@ -12,6 +12,7 @@
 // first loads (gzip page / fast / dense, ms): unthrottled 226 / 285 / 335; 20 Mbps 490 / 468 / 478;
 // 9 Mbps 811 / 656 / 684; 1.6 Mbps 3,780 / 2,585 / 2,536; 0.5 Mbps 11,756 / 7,661 / 7,577. Dense
 // is 4.5 KB smaller but takes 60 ms longer to open, which only pays below about 1 Mbps.
+use "std/array.bx";
 use "std/blackhole.bx";
 use "std/files.bx";
 use "std/os.bx";
@@ -85,12 +86,14 @@ match file_read_bytes(module) {
 let wiped: Int = os_run("rm -rf " + scratch);
 match file_read_bytes(PAGE) {
     None => { print_error(PAGE + " is missing; build the page first"); exit(1); }
-    Some(page) => {
-        let packed: [Int] = blackhole_pack(page, BH_FAST);
-        match blackhole_unpack(packed, 1024 * 1024 * 1024) {
+    Some(read) => {
+        // Black Hole works on `[u8]` (Burxt 1.10.0); files are read and written as `[Int]`.
+        let page: [u8] = array_u8_from_ints(read);
+        let packed: [Int] = array_ints_from_u8(blackhole_pack(page, BH_FAST));
+        match blackhole_unpack(array_u8_from_ints(packed), 1024 * 1024 * 1024) {
             Error(why) => { print_error("the packed page does not open: " + why); exit(1); }
             Ok(back) => {
-                if !same(back, page) {
+                if !same(array_ints_from_u8(back), read) {
                     print_error("the packed page opens to different bytes");
                     exit(1);
                 }

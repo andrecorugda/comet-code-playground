@@ -1,6 +1,6 @@
 # Burxt — reference for writing programs in the playground
 
-Burxt is a small, strict, statically typed language (compiler 1.9.0). Its compiler **refuses** whole classes of
+Burxt is a small, strict, statically typed language (compiler 1.10.0). Its compiler **refuses** whole classes of
 mistakes (silent rounding of money, unhandled enum cases, missing effect declarations, writing to immutable
 things). Syntax resembles Rust/TypeScript only superficially: **do not guess — use the forms below.**
 Expect to iterate: the checker's error messages are written as advice and name the fix.
