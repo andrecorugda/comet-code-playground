@@ -1539,11 +1539,30 @@ function run_star(store: Store, source: String, project: [ProjectFile], workspac
         }
         return r;
     }
+    // A cross build stops at the object and says so ("not linked: link it with that target's
+    // toolchain"); star-build then links it itself. Shown to a visitor whose app built, those two lines
+    // read as a failure, so a successful build keeps every OTHER line and drops just these.
+    r.stderr = without_link_chatter(r.stderr);
     let has_css: Bool = file_is_file(out + "/showcase.css");
     let wrote: Int = file_write(out + "/index.html", preview_page(has_css));
     r.preview = "/p/" + run_id + "/";
     r.stdout = "";
     return r;
+}
+
+// The two lines `burxt build --target wasm32-unknown-unknown` prints before star-build links the
+// object it made. Only for a build that DID produce its module: when linking fails they are the clue.
+pure function without_link_chatter(stderr: String) -> String allocates {
+    let mutable kept: [String] = [];
+    let lines: [String] = string_split(stderr, "\n");
+    for line in lines {
+        let chatter: Bool = (string_starts_with(line, "compiled ") && string_ends_with(line, "(wasm32-unknown-unknown)"))
+            || string_starts_with(line, "not linked: link it with that target's toolchain");
+        if !chatter {
+            let k: Int = push(kept, line);
+        }
+    }
+    return string_trim(string_join(kept, "\n"));
 }
 
 // **One run, start to finish, in the calling process.** The HTTP layer calls this in a forked child so

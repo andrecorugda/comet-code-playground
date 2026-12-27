@@ -1301,8 +1301,11 @@ if up {
         let x46: Int = check(tally, string_starts_with(url, "/p/") && page.status == 200
             && contains(page.body, "showcase.wasm") && contains(header_of(page, "content-security-policy"), "sandbox")
             && module.status == 200 && header_of(module, "content-type") == "application/wasm"
-            && substring(module.body, 1, 3) == "asm" && driver.status == 200 && contains(driver.body, "export"),
-            "a star run builds to wasm and is served as a sandboxed preview page", clip(preview_body));
+            && substring(module.body, 1, 3) == "asm" && driver.status == 200 && contains(driver.body, "export")
+            // The build's own step-one chatter is not shown to a visitor whose app built.
+            && !contains(text_of(field_of(parsed(preview_body), "stderr")), "not linked"),
+            "a star run builds to wasm and is served as a sandboxed preview page, with no link chatter in its console",
+            clip(preview_body));
     } else {
         let s2: Int = skip(tally, "a star preview built in the sandbox", "docker is not running or star is not provisioned");
     }

@@ -1,4 +1,4 @@
-# star — components for the comet playground (`.sbmx`, star-burxt v0.3.0)
+# star — components for the comet playground (`.sbmx`, star-burxt v0.4.0)
 
 A `.sbmx` file is a **document** (BMX markup: Markdown plus `:block:` elements) with an optional
 `===bx` section of **Burxt** code. star compiles it to a Burxt component; the playground then builds

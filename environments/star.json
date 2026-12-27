@@ -9,7 +9,7 @@
     "mkdir -p /tmp/b /usr/local/lib/burxt && tar xzf /tmp/b.tgz -C /tmp/b --strip-components=1 && install -m 755 /tmp/b/burxt /usr/local/bin/burxt && install -m 644 /tmp/b/lib/*.bx /usr/local/lib/burxt/ && rm -rf /tmp/b /tmp/b.tgz"
   ],
   "bootstrap": [
-    "git clone --depth 1 --branch v0.3.0 https://github.com/andrecorugda/star-burxt /opt/star && cd /opt/star && test \"$(git rev-parse HEAD)\" = 66134880ebda2b2b1d4edf7733826aaf19a7cd49 && burxt fetch && burxt build examples/generate.bx -o /usr/local/bin/star-generate && burxt build examples/build.bx -o /usr/local/bin/star-build"
+    "git clone --depth 1 --branch v0.4.0 https://github.com/andrecorugda/star-burxt /opt/star && cd /opt/star && test \"$(git rev-parse HEAD)\" = 6cdd7cff113873eadc458b988d48e887fed54b7a && burxt fetch && burxt build examples/generate.bx -o /usr/local/bin/star-generate && burxt build examples/build.bx -o /usr/local/bin/star-build"
   ],
   "file": "Showcase.sbmx",
   "run": [
