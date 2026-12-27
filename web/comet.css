@@ -769,3 +769,68 @@ button.stat:hover { color: var(--ink); }
 .scroller { background: transparent; }
 .gn { background: var(--glass-strong); }
 .status { background: transparent; }
+
+/* ---- macOS pass ----------------------------------------------------------------------------------
+   Andre (2026-12-27): "the cards, the header, the spacing doesn't feel like apple". What made it read as
+   a web page rather than a Mac app, and the answer to each:
+   - the face: `-apple-system` is Segoe UI on Windows. Inter (SIL OFL, web/fonts/) is drawn in the same
+     spirit and is used where SF is not there; SF itself is never shipped.
+   - the toolbar: title left, the language control CENTRED, actions right, every control 28 px, rounded
+     rectangles (radius 7) rather than web pills;
+   - an 8-point rhythm: 16 px around and between the panes, 44 px pane headers, content inset 16 px, and
+     the status line aligned with the panes' content rather than the window edge. */
+@font-face {
+  font-family: "Inter Comet"; src: url("fonts/InterVariable.woff2") format("woff2");
+  font-weight: 100 900; font-style: normal; font-display: swap;
+}
+:root {
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Comet", Inter, "Segoe UI", sans-serif;
+  --r-control: 7px;
+  --r-pane: 12px;
+}
+body { font-size: 13px; letter-spacing: -.006em; font-feature-settings: "cv11", "ss03"; }
+
+.app { grid-template-rows: 52px minmax(0, 1fr) 34px; }
+.bar {
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+  gap: 16px; padding: 0 16px 0 20px;
+}
+.brand { justify-self: start; gap: 10px; }
+.name { font-size: 15px; font-weight: 650; letter-spacing: -.02em; }
+.seg { justify-self: center; padding: 2px; border-radius: 9px; }
+.seg-btn { height: 24px; padding: 0 16px; border-radius: var(--r-control); font-size: 12.5px; font-weight: 550; min-width: 64px; }
+.tools { justify-self: end; margin-left: 0; gap: 8px; }
+
+.btn { height: 28px; padding: 0 11px; border-radius: var(--r-control); font-size: 12.5px; font-weight: 550; gap: 6px; }
+.btn.icon { width: 28px; }
+.btn.small { height: 26px; padding: 0 9px; border-radius: 6px; font-size: 12px; }
+.btn.agent { background: transparent; border-color: var(--hair-2); }
+.btn.agent:hover { background: rgba(118, 118, 128, .10); }
+.btn.primary { box-shadow: 0 1px 0 rgba(255, 255, 255, .25) inset, 0 1px 2px rgba(0, 113, 227, .30); }
+.btn.run { padding: 0 14px 0 12px; }
+.live-pill { height: 28px; border-radius: var(--r-control); }
+
+.work {
+  grid-template-columns: minmax(0, min(var(--split), calc(100% - 340px))) 16px minmax(0, 1fr);
+  padding: 16px 16px 0;
+}
+.left, .right { border-radius: var(--r-pane); }
+.splitter::after { left: 7px; }
+
+.filebar, .pane-tabs { height: 44px; padding: 0 10px 0 16px; gap: 6px; border-bottom-color: var(--hair); }
+.file { font-size: 13px; font-weight: 600; color: var(--ink); letter-spacing: -.01em; }
+.tab { height: 26px; padding: 0 12px; border-radius: 6px; font-size: 12.5px; font-weight: 550; }
+.pane-tabs { padding-left: 10px; }
+
+.status { padding: 0 32px; gap: 16px; font-size: 11.5px; }
+.stat { font-size: 11.5px; }
+
+.sheet { border-radius: 16px; padding: 24px 28px 22px; }
+.ex { border-radius: 9px; }
+/* The dock is as tall as what it holds: a clean file gets one line, as Xcode's issue area does, and
+   problems, review notes or assets get the full height. */
+.dock:has(> .dock-body > .empty):not(:has(.prob)) { height: auto; }
+.dock:has(> .dock-body > .empty):not(:has(.prob)) .dock-body { flex: none; padding-bottom: 8px; }
+.dock-tabs { padding: 8px 10px 2px; }
+.dock-body { padding: 4px 10px 12px; }
+.empty { padding: 8px 6px; }

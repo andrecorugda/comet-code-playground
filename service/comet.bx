@@ -464,6 +464,7 @@ pure function content_type(path: String) -> String {
     if string_ends_with(path, ".gif") { return "image/gif"; }
     if string_ends_with(path, ".webp") { return "image/webp"; }
     if string_ends_with(path, ".ico") { return "image/x-icon"; }
+    if string_ends_with(path, ".woff2") { return "font/woff2"; }
     if string_ends_with(path, ".txt") { return "text/plain; charset=utf-8"; }
     return "application/octet-stream";
 }
