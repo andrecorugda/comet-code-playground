@@ -75,6 +75,11 @@ function from_text(text: String) -> Model allocates {
 :props: model: Model
 :!props:
 
+# Your cart
+
+A star file is a **document first**. This heading and these sentences are written the way a BMX page
+is, and the live cart sits in the middle of them.
+
 :div: class=cart
     :for: r in rows(model) key r.key
         :div: class=row
@@ -87,3 +92,6 @@ function from_text(text: String) -> Model allocates {
     :!for:
     :p: class=total child={total(model)} :!p:
 :!div:
+
+Prices are exact: they are **Decimal** values in *logic/cart.bx*, so three notebooks cost 13.50, not
+13.499999.
