@@ -19,6 +19,7 @@ use "std/time.bx";
 use "bmx/burxt/bmx.bx";
 use "star/star.bx";
 use "store.bx";
+use "analytics.bx";
 
 const SOURCE_MAX_BYTES: Int = 65536;
 const CHECK_SECONDS: Int = 5;
@@ -1583,6 +1584,15 @@ function perform_run(store: Store, run_id: String, lang: String, source: String,
     }
     let body: String = run_json(r);
     let saved: Bool = write_atomically(run_dir(store, run_id) + "/result.json", body);
+    let mutable problems: Int = 0;
+    let mutable d: Int = 0;
+    while d < len(r.diagnostics) {
+        if r.diagnostics[d].severity == "error" {
+            problems += 1;
+        }
+        d += 1;
+    }
+    let noted: Bool = analytics_result(store, run_id, r.exit, r.timed_out, r.ms, problems, r.stderr);
     if len(workspace) > 0 {
         let n: Int = record_event(store, workspace, "run", lang, source, body, by);
     }

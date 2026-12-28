@@ -581,6 +581,9 @@ function cleanup(store: Store) -> Int touches commands, files, input, clock {
         + " -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec rm -rf \{\} + 2>/dev/null");
     let limits: Capture = os_capture_status("find " + quoted(store.root + "/limits")
         + " -mindepth 1 -maxdepth 1 -type f -mmin +120 -delete 2>/dev/null");
+    // The operator's record of visits and runs (analytics.bx) is kept 90 days.
+    let analytics: Capture = os_capture_status("find " + quoted(store.root + "/analytics")
+        + " -mindepth 1 -maxdepth 1 -type d -mtime +90 -exec rm -rf \{\} + 2>/dev/null");
     let conns: Capture = os_capture_status("find " + quoted(store.root + "/conns")
         + " -mindepth 1 -maxdepth 1 -type f -mmin +120 -delete 2>/dev/null");
     let old: Capture = os_capture_status("find " + quoted(store.root + "/workspaces")

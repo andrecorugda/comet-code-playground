@@ -1,0 +1,624 @@
+// ============================================================================
+// service/analytics.bx — who came, and what they tried to run.
+//
+// comet's own record of its visitors, kept on comet's own disk and shown only to its operator. There
+// is no third-party script on the page and nothing leaves this machine: the page a visitor loads is
+// the same with or without this file.
+//
+// ---- what is recorded -----------------------------------------------------------------------------
+//
+// One small JSON file per event, under `<data>/analytics/<YYYY-MM-DD>/`:
+//
+//   visit     a page load: address, browser, the page that linked here, the query it opened with
+//   check     a check: language and the code's hash and size (checks run while typing, so no code)
+//   run       a run: language, the code's hash, size and first line, and the code itself, kept once a
+//             day per distinct text in `code/<sha256>.txt`
+//   result    how that run ended: exit code, timed out, milliseconds, the first line of its errors
+//   workspace a browser starting a session; mcp, an agent's request
+//
+// **One file per event, never an appended log.** Sixteen workers write at once, and `file_append`
+// reads the whole file and writes it back, so two appends at the same moment would lose one. A file
+// written beside its name and renamed into place cannot be half-written or overwritten.
+//
+// **Kept 90 days.** `cleanup` (store.bx) removes a day's directory once it is 90 days old. The page
+// says that it is recorded and for how long.
+//
+// ---- who may read it ------------------------------------------------------------------------------
+//
+// `/admin/`, behind HTTP Basic authentication over HTTPS: the browser asks for the password itself, so
+// the report needs no login page, no session and no cookie. Only a PBKDF2 hash of the password is
+// stored, in `<data>/admin.password`, written by `comet --set-admin-password` from standard input.
+// With no such file every `/admin/` request is refused: the report is off until someone turns it on.
+// ============================================================================
+
+use "std/files.bx";
+use "std/string.bx";
+use "std/json.bx";
+use "std/http.bx";
+use "std/os.bx";
+use "std/time.bx";
+use "std/hash.bx";
+use "std/encoding.bx";
+use "std/array.bx";
+use "std/html.bx";
+use "store.bx";
+
+const ANALYTICS_DAYS: Int = 90;
+const ANALYTICS_FIELD_MAX: Int = 300;
+const ANALYTICS_LINE_MAX: Int = 120;
+const ADMIN_ITERATIONS: Int = 210000;
+const ADMIN_PASSWORD_MIN: Int = 12;
+
+pure function analytics_cap(text: String, most: Int) -> String allocates {
+    if len(text) <= most {
+        return text;
+    }
+    return substring(text, 0, most);
+}
+
+pure function analytics_header(request: HttpRequest, name: String) -> String {
+    match http_header(request, name) {
+        Some(v) => { return analytics_cap(v, ANALYTICS_FIELD_MAX); }
+        None => { return ""; }
+    }
+}
+
+// The first line of `text` that is not blank, trimmed and cut to a readable length.
+pure function analytics_first_line(text: String) -> String allocates {
+    let lines: [String] = string_lines(text);
+    let mutable i: Int = 0;
+    while i < len(lines) {
+        let line: String = string_trim(lines[i]);
+        if len(line) > 0 {
+            return analytics_cap(line, ANALYTICS_LINE_MAX);
+        }
+        i += 1;
+    }
+    return "";
+}
+
+function analytics_today() -> String touches clock {
+    return time_format_date(time_from_unix(os_now()));
+}
+
+function analytics_day_dir(store: Store, day: String) -> String touches commands, files, input {
+    let a: Bool = file_make_directory(store.root + "/analytics");
+    let dir: String = store.root + "/analytics/" + day;
+    let b: Bool = file_make_directory(dir);
+    return dir;
+}
+
+// Writes one event. `fields` is the JSON object's inside, already rendered: `"kind":"run",...`.
+function analytics_write(store: Store, fields: String) -> Bool touches commands, files, input, clock {
+    if len(store.root) == 0 {
+        return false;
+    }
+    let mutable micros: Int = os_now() * 1000000;
+    match time_wall_micros() {
+        Some(m) => { micros = m; }
+        None => { }
+    }
+    let dir: String = analytics_day_dir(store, analytics_today());
+    let name: String = to_string(micros) + "-" + random_id(6) + ".json";
+    return write_atomically(dir + "/" + name, "\{\"t\":" + to_string(micros) + "," + fields + "\}");
+}
+
+// A visit, check, run, workspace or MCP request as it arrives. `source` is "" for a visit; with
+// `keep_code` the code is kept beside the day's events, once per distinct text.
+function analytics_note(store: Store, kind: String, ip: String, request: HttpRequest, lang: String,
+        source: String, keep_code: Bool, run: String, workspace: String) -> Bool touches commands, files, input, clock {
+    let mutable fields: String = "\"kind\":" + q(kind) + ",\"ip\":" + q(analytics_cap(ip, 64))
+        + ",\"ua\":" + q(analytics_header(request, "user-agent"))
+        + ",\"ref\":" + q(analytics_header(request, "referer"))
+        + ",\"path\":" + q(analytics_cap(request.path, ANALYTICS_FIELD_MAX))
+        + ",\"query\":" + q(analytics_cap(request.query, ANALYTICS_FIELD_MAX))
+        + ",\"lang\":" + q(analytics_cap(lang, 32)) + ",\"workspace\":" + q(analytics_cap(workspace, 64))
+        + ",\"run\":" + q(run);
+    if len(source) > 0 {
+        let hash: String = hash_hex(sha256_text(source));
+        fields = fields + ",\"code\":" + q(hash) + ",\"size\":" + to_string(len(source))
+            + ",\"first\":" + q(analytics_first_line(source));
+        if keep_code {
+            let path: String = analytics_day_dir(store, analytics_today()) + "/code-" + hash + ".txt";
+            if !file_exists(path) {
+                let kept: Bool = write_atomically(path, source);
+            }
+        }
+    }
+    return analytics_write(store, fields);
+}
+
+// How run `run` ended.
+function analytics_result(store: Store, run: String, exit_code: Int, timed_out: Bool, ms: Int,
+        problems: Int, errors: String) -> Bool touches commands, files, input, clock {
+    return analytics_write(store, "\"kind\":\"result\",\"run\":" + q(run) + ",\"exit\":"
+        + to_string(exit_code) + ",\"timed_out\":" + json_bool(timed_out) + ",\"ms\":" + to_string(ms)
+        + ",\"problems\":" + to_string(problems) + ",\"error\":" + q(analytics_first_line(errors)));
+}
+
+// ---- the password -----------------------------------------------------------------------------------
+
+// `pbkdf2-sha256$<iterations>$<salt>$<hash>`, the salt and hash in hex.
+function admin_password_set(store: Store, password: String) -> String touches commands, files, input {
+    if len(password) < ADMIN_PASSWORD_MIN {
+        return "the password must be at least 12 characters";
+    }
+    match secure_token_hex(16) {
+        None => { return "the machine gave no randomness for a salt"; }
+        Some(salt) => {
+            let hash: String = hash_hex(pbkdf2_sha256_text(password, salt, ADMIN_ITERATIONS, 32));
+            let line: String = "pbkdf2-sha256$" + to_string(ADMIN_ITERATIONS) + "$" + salt + "$" + hash + "\n";
+            if !write_atomically(store.root + "/admin.password", line) {
+                return "could not write " + store.root + "/admin.password";
+            }
+            return "";
+        }
+    }
+}
+
+pure function admin_password_of(header: String) -> Option<String> allocates {
+    let text: String = string_trim(header);
+    if len(text) < 7 || string_to_lower_ascii(substring(text, 0, 6)) != "basic " {
+        return Option.None;
+    }
+    match encoding_base64_decode_text(string_trim(substring(text, 6, len(text) - 6))) {
+        None => { return Option.None; }
+        Some(pair) => {
+            let colon: Int = string_find(pair, ":");
+            if colon < 0 {
+                return Option.None;
+            }
+            return Option.Some(substring(pair, colon + 1, len(pair) - colon - 1));
+        }
+    }
+}
+
+// Whether `Authorization` carries the operator's password. False when none has been set.
+function admin_allowed(store: Store, request: HttpRequest) -> Bool touches commands, files, input {
+    let stored: [String] = string_split(string_trim(read_or_empty(store.root + "/admin.password")), "$");
+    if len(stored) != 4 || stored[0] != "pbkdf2-sha256" {
+        return false;
+    }
+    let iterations: Int = string_to_int(stored[1], 0);
+    if iterations < 1000 || iterations > 10000000 {
+        return false;
+    }
+    match http_header(request, "authorization") {
+        None => { return false; }
+        Some(header) => {
+            match admin_password_of(header) {
+                None => { return false; }
+                Some(password) => {
+                    let given: [Int] = pbkdf2_sha256_text(password, stored[2], iterations, 32);
+                    match encoding_hex_decode(stored[3]) {
+                        None => { return false; }
+                        Some(want) => { return hash_equals_constant_time(given, want); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+function admin_password_exists(store: Store) -> Bool touches commands, files, input {
+    return file_exists(store.root + "/admin.password");
+}
+
+// ---- the report ---------------------------------------------------------------------------------
+
+class Ev {
+    t: Int, kind: String, ip: String, ua: String, referrer: String, path: String, query: String,
+    lang: String, workspace: String, run: String, code: String, size: Int, first: String,
+    exit_code: Int, timed_out: Bool, ms: Int, problems: Int, error: String
+}
+
+class Visitor {
+    ip: String, ua: String, first: Int, last: Int, visits: Int, checks: Int, runs: Int, failed: Int,
+    langs: [String], referrers: [String], workspaces: [String]
+}
+
+class Code { hash: String, lang: String, first: String, size: Int, runs: Int, last: Int, people: [String] }
+
+pure function ev_text(value: Json, name: String) -> String {
+    match json_at(value, name) {
+        None => { return ""; }
+        Some(v) => {
+            match json_as_text(v) {
+                Some(t) => { return t; }
+                None => {
+                    match json_digits(v) {
+                        Some(d) => { return d; }
+                        None => { return ""; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pure function ev_int(value: Json, name: String) -> Int {
+    return string_to_int(ev_text(value, name), 0);
+}
+
+pure function ev_truth(value: Json, name: String) -> Bool {
+    match json_at(value, name) {
+        None => { return false; }
+        Some(v) => {
+            match json_as_truth(v) {
+                Some(b) => { return b; }
+                None => { return false; }
+            }
+        }
+    }
+}
+
+pure function analytics_day_ok(day: String) -> Bool {
+    if len(day) != 10 {
+        return false;
+    }
+    let mutable i: Int = 0;
+    while i < 10 {
+        let b: Int = byte_at(day, i);
+        if i == 4 || i == 7 {
+            if b != 45 { return false; }
+        } else {
+            if b < 48 || b > 57 { return false; }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pure function analytics_hash_ok(hash: String) -> Bool {
+    if len(hash) != 64 {
+        return false;
+    }
+    let mutable i: Int = 0;
+    while i < 64 {
+        let b: Int = byte_at(hash, i);
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// The days that have a record, newest first.
+function analytics_days(store: Store) -> [String] touches commands, files, input {
+    let mutable out: [String] = [];
+    match file_list_directory(store.root + "/analytics") {
+        None => { return out; }
+        Some(names) => {
+            let mutable days: [String] = [];
+            let mutable i: Int = 0;
+            while i < len(names) {
+                let name: String = string_trim(names[i]);
+                if analytics_day_ok(name) { let a: Int = push(days, name); }
+                i += 1;
+            }
+            let s: Int = array_sort(days);
+            let mutable j: Int = len(days) - 1;
+            while j >= 0 {
+                let b: Int = push(out, days[j]);
+                j -= 1;
+            }
+            return out;
+        }
+    }
+}
+
+function analytics_events(store: Store, day: String) -> [Ev] touches commands, files, input {
+    let mutable out: [Ev] = [];
+    let dir: String = store.root + "/analytics/" + day;
+    match file_list_directory(dir) {
+        None => { return out; }
+        Some(names) => {
+            let mutable files: [String] = [];
+            let mutable i: Int = 0;
+            while i < len(names) {
+                let name: String = string_trim(names[i]);
+                if string_ends_with(name, ".json") && !string_starts_with(name, ".") {
+                    let a: Int = push(files, name);
+                }
+                i += 1;
+            }
+            let s: Int = array_sort(files);
+            i = 0;
+            while i < len(files) {
+                match json_parse(read_or_empty(dir + "/" + files[i])) {
+                    Error(bad) => { }
+                    Ok(v) => {
+                        let b: Int = push(out, Ev {
+                            t: ev_int(v, "t"), kind: ev_text(v, "kind"), ip: ev_text(v, "ip"), ua: ev_text(v, "ua"),
+                            referrer: ev_text(v, "ref"), path: ev_text(v, "path"), query: ev_text(v, "query"),
+                            lang: ev_text(v, "lang"), workspace: ev_text(v, "workspace"), run: ev_text(v, "run"),
+                            code: ev_text(v, "code"), size: ev_int(v, "size"), first: ev_text(v, "first"),
+                            exit_code: ev_int(v, "exit"), timed_out: ev_truth(v, "timed_out"), ms: ev_int(v, "ms"),
+                            problems: ev_int(v, "problems"), error: ev_text(v, "error") });
+                    }
+                }
+                i += 1;
+            }
+            return out;
+        }
+    }
+}
+
+// "Chrome on Android", from a User-Agent. Order matters: Edge and Opera also say Chrome, and Chrome
+// also says Safari.
+pure function analytics_browser(ua: String) -> String allocates {
+    let lower: String = string_to_lower_ascii(ua);
+    if len(ua) == 0 {
+        return "no browser named";
+    }
+    let mutable browser: String = "other";
+    if string_contains(lower, "bot") || string_contains(lower, "crawl") || string_contains(lower, "spider")
+        || string_contains(lower, "curl") || string_contains(lower, "python") || string_contains(lower, "wget") {
+        return "bot or script: " + analytics_cap(ua, 60);
+    }
+    if string_contains(lower, "edg/") { browser = "Edge"; }
+    else if string_contains(lower, "opr/") { browser = "Opera"; }
+    else if string_contains(lower, "firefox/") || string_contains(lower, "fxios/") { browser = "Firefox"; }
+    else if string_contains(lower, "chrome/") || string_contains(lower, "crios/") { browser = "Chrome"; }
+    else if string_contains(lower, "safari/") { browser = "Safari"; }
+    let mutable system: String = "";
+    if string_contains(lower, "iphone") { system = "iPhone"; }
+    else if string_contains(lower, "ipad") { system = "iPad"; }
+    else if string_contains(lower, "android") { system = "Android"; }
+    else if string_contains(lower, "windows") { system = "Windows"; }
+    else if string_contains(lower, "mac os") { system = "Mac"; }
+    else if string_contains(lower, "cros") { system = "ChromeOS"; }
+    else if string_contains(lower, "linux") { system = "Linux"; }
+    if len(system) == 0 {
+        return browser;
+    }
+    return browser + " on " + system;
+}
+
+// "14:03:22" UTC.
+pure function analytics_clock(micros: Int) -> String allocates {
+    let iso: String = time_format_iso(time_from_unix(divide_floor(micros, 1000000)));
+    let at: Int = string_find(iso, "T");
+    if at < 0 || at + 9 > len(iso) {
+        return iso;
+    }
+    return substring(iso, at + 1, 8);
+}
+
+pure function analytics_has(list: [String], item: String) -> Bool {
+    let mutable i: Int = 0;
+    while i < len(list) {
+        if list[i] == item { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+function analytics_add(mutable list: [String], item: String) -> Int {
+    if len(item) > 0 && !analytics_has(list, item) {
+        return push(list, item);
+    }
+    return len(list);
+}
+
+// The referrer's host, or "" for none or for comet itself.
+pure function analytics_from(referrer: String) -> String allocates {
+    let mutable rest: String = referrer;
+    let scheme: Int = string_find(rest, "://");
+    if scheme >= 0 {
+        rest = substring(rest, scheme + 3, len(rest) - scheme - 3);
+    }
+    let slash: Int = string_find(rest, "/");
+    if slash >= 0 {
+        rest = substring(rest, 0, slash);
+    }
+    if rest == "play.burxt-lang.org" || string_starts_with(rest, "localhost") || string_starts_with(rest, "127.0.0.1") {
+        return "";
+    }
+    return rest;
+}
+
+pure function analytics_join(list: [String]) -> String allocates {
+    let mutable out: String = "";
+    let mutable i: Int = 0;
+    while i < len(list) {
+        if i > 0 { out = out + ", "; }
+        out = out + list[i];
+        i += 1;
+    }
+    return out;
+}
+
+pure function esc(text: String) -> String allocates {
+    return html_escape(text);
+}
+
+function analytics_result_of(events: [Ev], run: String) -> Int {
+    let mutable i: Int = 0;
+    while i < len(events) {
+        if events[i].kind == "result" && events[i].run == run { return i; }
+        i += 1;
+    }
+    return 0 - 1;
+}
+
+pure function analytics_failed(e: Ev) -> Bool {
+    return e.exit_code != 0 || e.timed_out || e.problems > 0;
+}
+
+function analytics_page(store: Store, wanted: String) -> String touches commands, files, input, clock {
+    let days: [String] = analytics_days(store);
+    let mutable day: String = wanted;
+    if !analytics_day_ok(day) {
+        day = analytics_today();
+    }
+    let events: [Ev] = analytics_events(store, day);
+    let mutable visitors: [Visitor] = [];
+    let mutable codes: [Code] = [];
+    let mutable visits: Int = 0;
+    let mutable checks: Int = 0;
+    let mutable runs: Int = 0;
+    let mutable failed: Int = 0;
+    let mutable i: Int = 0;
+    while i < len(events) {
+        let e: Ev = events[i];
+        if e.kind != "result" {
+            let mutable v: Int = 0;
+            while v < len(visitors) && !(visitors[v].ip == e.ip && visitors[v].ua == e.ua) {
+                v += 1;
+            }
+            if v == len(visitors) {
+                let a: Int = push(visitors, Visitor { ip: e.ip, ua: e.ua, first: e.t, last: e.t, visits: 0,
+                    checks: 0, runs: 0, failed: 0, langs: [], referrers: [], workspaces: [] });
+            }
+            let mutable who: Visitor = visitors[v];
+            who.last = e.t;
+            let l: Int = analytics_add(who.langs, e.lang);
+            let r: Int = analytics_add(who.referrers, analytics_from(e.referrer));
+            let w: Int = analytics_add(who.workspaces, e.workspace);
+            if e.kind == "visit" { who.visits += 1; visits += 1; }
+            if e.kind == "check" { who.checks += 1; checks += 1; }
+            if e.kind == "run" {
+                who.runs += 1;
+                runs += 1;
+                let found: Int = analytics_result_of(events, e.run);
+                if found >= 0 && analytics_failed(events[found]) { who.failed += 1; failed += 1; }
+                let mutable c: Int = 0;
+                while c < len(codes) && codes[c].hash != e.code { c += 1; }
+                if c == len(codes) {
+                    let b: Int = push(codes, Code { hash: e.code, lang: e.lang, first: e.first, size: e.size,
+                        runs: 0, last: e.t, people: [] });
+                }
+                let mutable code: Code = codes[c];
+                code.runs += 1;
+                code.last = e.t;
+                let p: Int = analytics_add(code.people, e.ip);
+                codes[c] = code;
+            }
+            visitors[v] = who;
+        }
+        i += 1;
+    }
+    let mutable out: String = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        + "<title>comet analytics " + day + "</title><style>"
+        + "body\{font:14px system-ui,sans-serif;margin:24px;color:#1d2230;background:#fafbfd\}"
+        + "h1\{font-size:20px;margin:0 0 4px\}h2\{font-size:15px;margin:28px 0 8px\}"
+        + "table\{border-collapse:collapse;width:100%;background:#fff\}td,th\{border-bottom:1px solid #e4e7ef;padding:6px 8px;text-align:left;vertical-align:top\}"
+        + "th\{font-weight:600;color:#5a6276;font-size:12px\}td.n\{text-align:right;font-variant-numeric:tabular-nums\}"
+        + ".bad\{color:#b3261e\}.dim\{color:#7a8195\}code\{font:12px ui-monospace,monospace;white-space:pre-wrap;word-break:break-all\}"
+        + "nav a\{margin-right:10px\}.tiles\{display:flex;gap:24px;margin:12px 0\}.tiles div\{font-size:24px;font-weight:600\}.tiles span\{display:block;font-size:12px;color:#5a6276;font-weight:400\}"
+        + "</style><h1>comet analytics: " + day + " (UTC)</h1><nav>";
+    let mutable d: Int = 0;
+    while d < len(days) && d < 31 {
+        if days[d] == day {
+            out = out + "<b>" + days[d] + "</b> ";
+        } else {
+            out = out + "<a href=\"?day=" + days[d] + "\">" + days[d] + "</a> ";
+        }
+        d += 1;
+    }
+    out = out + "</nav><div class=tiles><div>" + to_string(len(visitors)) + "<span>people (address + browser)</span></div>"
+        + "<div>" + to_string(visits) + "<span>page loads</span></div><div>" + to_string(runs) + "<span>runs</span></div>"
+        + "<div>" + to_string(failed) + "<span>runs that failed</span></div><div>" + to_string(checks) + "<span>checks</span></div></div>";
+    // People, most active first.
+    out = out + "<h2>Who</h2><table><tr><th>Address</th><th>Browser</th><th>First</th><th>Last</th>"
+        + "<th>Loads</th><th>Runs</th><th>Failed</th><th>Checks</th><th>Languages</th><th>Came from</th></tr>";
+    let mutable shown: [Bool] = [];
+    let mutable k: Int = 0;
+    while k < len(visitors) { let z: Int = push(shown, false); k += 1; }
+    k = 0;
+    while k < len(visitors) {
+        let mutable best: Int = 0 - 1;
+        let mutable j: Int = 0;
+        while j < len(visitors) {
+            if !shown[j] && (best < 0 || visitors[j].runs * 1000 + visitors[j].checks + visitors[j].visits
+                    > visitors[best].runs * 1000 + visitors[best].checks + visitors[best].visits) {
+                best = j;
+            }
+            j += 1;
+        }
+        shown[best] = true;
+        let v: Visitor = visitors[best];
+        let mutable mark: String = "";
+        if v.failed > 0 { mark = " bad"; }
+        out = out + "<tr><td><a href=\"https://ipinfo.io/" + esc(v.ip) + "\" rel=noreferrer target=_blank>" + esc(v.ip)
+            + "</a></td><td title=\"" + esc(v.ua) + "\">" + esc(analytics_browser(v.ua)) + "</td><td>" + analytics_clock(v.first)
+            + "</td><td>" + analytics_clock(v.last) + "</td><td class=n>" + to_string(v.visits) + "</td><td class=n>"
+            + to_string(v.runs) + "</td><td class=\"n" + mark + "\">" + to_string(v.failed)
+            + "</td><td class=n>" + to_string(v.checks) + "</td><td>" + esc(analytics_join(v.langs)) + "</td><td>"
+            + esc(analytics_join(v.referrers)) + "</td></tr>";
+        k += 1;
+    }
+    out = out + "</table>";
+    // What was run, most often first.
+    out = out + "<h2>What they ran</h2><table><tr><th>Runs</th><th>People</th><th>Language</th><th>First line</th><th>Size</th><th>Last</th><th></th></tr>";
+    let mutable done: [Bool] = [];
+    k = 0;
+    while k < len(codes) { let z: Int = push(done, false); k += 1; }
+    k = 0;
+    while k < len(codes) {
+        let mutable best: Int = 0 - 1;
+        let mutable j: Int = 0;
+        while j < len(codes) {
+            if !done[j] && (best < 0 || codes[j].runs > codes[best].runs) { best = j; }
+            j += 1;
+        }
+        done[best] = true;
+        let c: Code = codes[best];
+        out = out + "<tr><td class=n>" + to_string(c.runs) + "</td><td class=n>" + to_string(len(c.people)) + "</td><td>"
+            + esc(c.lang) + "</td><td><code>" + esc(c.first) + "</code></td><td class=n>" + to_string(c.size)
+            + "</td><td>" + analytics_clock(c.last) + "</td><td><a href=\"code/" + day + "/" + esc(c.hash) + "\" target=_blank>code</a></td></tr>";
+        k += 1;
+    }
+    out = out + "</table>";
+    // Every run, newest first, with how it ended.
+    out = out + "<h2>Every run</h2><table><tr><th>Time</th><th>Address</th><th>Language</th><th>First line</th><th>Ended</th><th></th></tr>";
+    i = len(events) - 1;
+    while i >= 0 {
+        let e: Ev = events[i];
+        if e.kind == "run" {
+            let found: Int = analytics_result_of(events, e.run);
+            let mutable ended: String = "<span class=dim>no result recorded</span>";
+            if found >= 0 {
+                let r: Ev = events[found];
+                if r.timed_out {
+                    ended = "<span class=bad>timed out</span>";
+                } else if analytics_failed(r) {
+                    ended = "<span class=bad>failed (exit " + to_string(r.exit_code) + ", " + to_string(r.problems)
+                        + " problems)</span> <code>" + esc(r.error) + "</code>";
+                } else {
+                    ended = "ok, " + to_string(r.ms) + " ms";
+                }
+            }
+            out = out + "<tr><td>" + analytics_clock(e.t) + "</td><td>" + esc(e.ip) + "</td><td>" + esc(e.lang)
+                + "</td><td><code>" + esc(e.first) + "</code></td><td>" + ended + "</td><td><a href=\"code/" + day + "/"
+                + esc(e.code) + "\" target=_blank>code</a></td></tr>";
+        }
+        i -= 1;
+    }
+    out = out + "</table>";
+    // Page loads, newest first: where people arrived from and what they opened.
+    out = out + "<h2>Page loads</h2><table><tr><th>Time</th><th>Address</th><th>Browser</th><th>Opened</th><th>From</th></tr>";
+    i = len(events) - 1;
+    while i >= 0 {
+        let e: Ev = events[i];
+        if e.kind == "visit" || e.kind == "mcp" {
+            let mutable opened: String = e.path;
+            if len(e.query) > 0 { opened = opened + "?" + e.query; }
+            if e.kind == "mcp" { opened = "MCP " + opened; }
+            out = out + "<tr><td>" + analytics_clock(e.t) + "</td><td>" + esc(e.ip) + "</td><td>" + esc(analytics_browser(e.ua))
+                + "</td><td><code>" + esc(opened) + "</code></td><td>" + esc(e.referrer) + "</td></tr>";
+        }
+        i -= 1;
+    }
+    out = out + "</table><p class=dim>Kept " + to_string(ANALYTICS_DAYS) + " days. Times are UTC. An address links to"
+        + " ipinfo.io, which is asked only when you click it.</p>";
+    return out;
+}
+
+// The text of a run's code, or "" when it is not kept.
+function analytics_code(store: Store, day: String, hash: String) -> String touches commands, files, input {
+    if !analytics_day_ok(day) || !analytics_hash_ok(hash) {
+        return "";
+    }
+    return read_or_empty(store.root + "/analytics/" + day + "/code-" + hash + ".txt");
+}

@@ -281,6 +281,22 @@ sudo systemctl restart comet
 restart drops connections that are open at that moment, which takes about a second. To update
 Burxt itself, repeat step 3 and then rebuild comet.
 
+## 12. The operator's report
+
+comet records each page load, check and run under `/var/lib/comet/analytics/`, one file per event,
+and deletes a day's record after 90 days (`service/analytics.bx`; the page's footer links to
+`/privacy.html`, which says so). The report at `https://play.burxt-lang.org/admin/` is off until it
+has a password. Set one from standard input, so it is in no shell history:
+
+```sh
+cd /opt/comet
+read -rs P && printf '%s\n' "$P" | sudo -u comet ./comet --set-admin-password --data /var/lib/comet; unset P
+```
+
+The browser then asks for it (any user name). Only a PBKDF2 hash is stored, in
+`/var/lib/comet/admin.password`; run the command again to change it, delete the file to turn the
+report off.
+
 ## 13. Without Docker: the native sandbox
 
 Burxt runs natively on any Linux, and Docker was never what made a run possible: it was what kept a

@@ -77,6 +77,7 @@ use "std/deflate.bx";
 use "std/hash.bx";
 use "lang.bx";
 use "mcp.bx";
+use "analytics.bx";
 
 external function accept(fd: i32, address: CPointer, length: CPointer) -> CInt touches network;
 external function setsockopt(fd: i32, level: i32, name: i32, value: CPointer, length: i32) -> CInt touches network;
@@ -795,6 +796,8 @@ function api_check(ctx: Context, request: HttpRequest) -> HttpResponse
     if wait > 0 {
         return too_many("checks", "120 a minute", wait);
     }
+    let noted: Bool = analytics_note(ctx.store, "check", client_address(ctx, request), request, asked.lang,
+        asked.source, false, "", asked.workspace);
     let mutable baseline: String = "";
     let mutable has_baseline: Bool = false;
     match json_parse(request.body) {
@@ -839,6 +842,8 @@ function api_run(ctx: Context, request: HttpRequest) -> HttpResponse
         let released: Bool = unlock(slot);
         return refusal(500, "the server could not record this run — try again");
     }
+    let noted: Bool = analytics_note(ctx.store, "run", client_address(ctx, request), request, asked.lang,
+        asked.source, true, id, asked.workspace);
     let answer: String = "\{\"run\":" + q(id) + "\}";
     if !needs_sandbox(asked.lang) {
         // BMX renders in this process in milliseconds, so the run is finished before the answer goes.
@@ -1044,6 +1049,10 @@ function route(ctx: Context, request: HttpRequest) -> HttpResponse
     }
     // MCP first: it answers its own preflight, which allows the headers an MCP client sends.
     if string_starts_with(path, "/mcp/") {
+        if method == "POST" {
+            let noted: Bool = analytics_note(ctx.store, "mcp", client_address(ctx, request), request, "", "",
+                false, "", "");
+        }
         return mcp_endpoint(ctx, request, substring(path, 5, len(path) - 5));
     }
     if method == "OPTIONS" {
@@ -1109,6 +1118,8 @@ function route(ctx: Context, request: HttpRequest) -> HttpResponse
         if len(id) == 0 {
             return refusal(500, "the server could not make a workspace — try again");
         }
+        let noted: Bool = analytics_note(ctx.store, "workspace", client_address(ctx, request), request, "", "",
+            false, "", id);
         return json_answer(200, "\{\"id\":" + q(id) + "\}");
     }
     if string_starts_with(path, "/api/workspace/") {
@@ -1126,10 +1137,78 @@ function route(ctx: Context, request: HttpRequest) -> HttpResponse
     if string_starts_with(path, "/p/") {
         return serve_preview(ctx, request, substring(path, 3, len(path) - 3));
     }
+    if path == "/admin" || string_starts_with(path, "/admin/") {
+        return admin_route(ctx, request);
+    }
     if string_starts_with(path, "/api/") || path == "/api" {
         return refusal(404, "no such endpoint: " + method + " " + path);
     }
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        let noted: Bool = analytics_note(ctx.store, "visit", client_address(ctx, request), request, "", "",
+            false, "", "");
+    }
     return serve_static(ctx, request);
+}
+
+// `?name=` as text, or "".
+function query_text(request: HttpRequest, name: String) -> String {
+    match http_query_params(request) {
+        None => { return ""; }
+        Some(params) => {
+            let mutable i: Int = 0;
+            while i < len(params) {
+                if params[i].name == name {
+                    return params[i].value;
+                }
+                i += 1;
+            }
+            return "";
+        }
+    }
+}
+
+// The operator's report (analytics.bx). Off, and answering 404, until a password has been set; then
+// HTTP Basic authentication, which the browser asks for by itself, with each address held to 20 tries
+// a minute because a wrong password costs this machine a PBKDF2 of 210,000 rounds.
+function admin_route(ctx: Context, request: HttpRequest) -> HttpResponse touches commands, files, input, clock, network {
+    if !admin_password_exists(ctx.store) {
+        return refusal(404, "the report is off: set its password on the server with"
+            + " `comet --set-admin-password --data DIR`");
+    }
+    if request.method != "GET" {
+        return refusal(405, "the report is read with GET");
+    }
+    let wait: Int = limit_hit(ctx.store, "admin", client_address(ctx, request), 20, 60);
+    if wait > 0 {
+        return too_many("report requests", "20 a minute", wait);
+    }
+    if !admin_allowed(ctx.store, request) {
+        let r: HttpResponse = respond(401, "text/plain; charset=utf-8", "the report needs its password\n");
+        let r2: HttpResponse = http_with_header(r, "WWW-Authenticate", "Basic realm=\"comet report\", charset=\"UTF-8\"");
+        return http_with_header(r2, "Cache-Control", "no-store");
+    }
+    if request.path == "/admin" {
+        let moved: HttpResponse = respond(302, "text/plain; charset=utf-8", "");
+        return http_with_header(moved, "Location", "/admin/");
+    }
+    let mutable r: HttpResponse = respond(404, "text/plain; charset=utf-8", "nothing here\n");
+    if request.path == "/admin/" {
+        r = respond(200, "text/html; charset=utf-8", analytics_page(ctx.store, query_text(request, "day")));
+    }
+    if string_starts_with(request.path, "/admin/code/") {
+        let parts: [String] = string_split(substring(request.path, 12, len(request.path) - 12), "/");
+        if len(parts) == 2 {
+            let text: String = analytics_code(ctx.store, parts[0], parts[1]);
+            if len(text) > 0 {
+                r = respond(200, "text/plain; charset=utf-8", text);
+            }
+        }
+    }
+    let a: HttpResponse = http_with_header(r, "Cache-Control", "no-store");
+    let b: HttpResponse = http_with_header(a, "X-Content-Type-Options", "nosniff");
+    let c: HttpResponse = http_with_header(b, "X-Frame-Options", "DENY");
+    let d: HttpResponse = http_with_header(c, "Referrer-Policy", "no-referrer");
+    return http_with_header(d, "Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
 }
 
 // One accepted connection: read, answer, close. Answers 1, or 2 for a heavy one (see HEAVY_BYTES).
@@ -1518,7 +1597,7 @@ function options_known() -> Bool touches input {
     let mutable i: Int = 1;
     while i < os_arg_count() {
         let flag: String = os_arg(i);
-        if flag == "--provision" || flag == "--acme-only" {
+        if flag == "--provision" || flag == "--acme-only" || flag == "--set-admin-password" {
             i += 1;
         } else {
             if flag == "--port" || flag == "--workers" || flag == "--sandboxes" || flag == "--data"
@@ -1530,7 +1609,8 @@ function options_known() -> Bool touches input {
                 print_error("comet: unknown option `" + flag + "`. Options: --port N, --workers N,"
                     + " --sandboxes N, --data DIR, --web DIR, --provision; for HTTPS --tls-cert FILE"
                     + " --tls-key FILE, --https-port N, --http-port N, --domain NAME, --acme-root DIR,"
-                    + " --tls-recheck N, --acme-only");
+                    + " --tls-recheck N, --acme-only; --set-admin-password reads the report's password from"
+                    + " standard input");
                 return false;
             }
         }
@@ -1628,6 +1708,25 @@ if len(domain) > 0 && !hostname_ok(domain) {
 }
 
 let the_store: Store = store_open(data_dir);
+// `comet --set-admin-password --data DIR`: the password for the operator's report, one line on
+// standard input (so it is in no shell history and no process list), stored as a PBKDF2 hash.
+if option_flag("--set-admin-password") {
+    match os_read_line() {
+        None => {
+            print_error("comet: no password on standard input");
+            exit(2);
+        }
+        Some(line) => {
+            let why: String = admin_password_set(the_store, string_trim(line));
+            if len(why) > 0 {
+                print_error("comet: " + why);
+                exit(2);
+            }
+            print("comet: the report's password is set; read it at /admin/");
+            exit(0);
+        }
+    }
+}
 if !file_is_directory(data_dir + "/runs") {
     print_error("comet: cannot use `" + data_dir + "` as the data directory — it could not be created");
     exit(2);

@@ -86,6 +86,23 @@ function ask(port: Int, method: String, path: String, kind: String, body: String
     }
 }
 
+// A GET carrying HTTP Basic credentials, for the operator's report.
+function get_as(port: Int, path: String, password: String, ip: String) -> Reply touches network, input {
+    let mutable extra: [HttpHeader] = [];
+    if len(password) > 0 {
+        let a: Int = push(extra, HttpHeader { name: "Authorization",
+            value: "Basic " + encoding_base64_encode_text("operator:" + password) });
+    }
+    let b: Int = push(extra, HttpHeader { name: "X-Forwarded-For", value: ip });
+    match http_send_request(127, 0, 0, 1, port, "127.0.0.1", "GET", path, extra, "") {
+        Ok(r) => { return Reply { status: r.status, body: r.body, headers: r.headers }; }
+        Error(why) => {
+            let mutable none: [HttpHeader] = [];
+            return Reply { status: 0, body: why, headers: none };
+        }
+    }
+}
+
 function get(port: Int, path: String) -> Reply touches network, input {
     return ask(port, "GET", path, "", "", "");
 }
@@ -1786,6 +1803,46 @@ let n4: Int = check(tally, contains(n_probe_ran, "no-network") && !contains(n_pr
     && contains(n_probe_ran, "Read-only file system"),
     "inside, there is no network and the system folders are read-only", clip(n_probe_ran));
 let n_stopped: Capture = os_capture_status("kill " + string_trim(n_started.output) + " 2>/dev/null; sleep 1; true");
+
+print("");
+print("the operator's report (analytics.bx)");
+let r_off: Reply = get_as(port, "/admin/", "", "10.9.0.9");
+let r1: Int = check(tally, r_off.status == 404 && contains(r_off.body, "set-admin-password"),
+    "with no password set, /admin/ is off and says how to turn it on", to_string(r_off.status) + " " + clip(r_off.body));
+let r_short: Capture = os_capture_status("printf 'too short\\n' | " + quoted(binary) + " --set-admin-password --data " + quoted(data));
+let r_pass: String = "a report password, long enough";
+let r_set: Capture = os_capture_status("printf '%s\\n' " + quoted(r_pass) + " | " + quoted(binary)
+    + " --set-admin-password --data " + quoted(data));
+let r_file: String = read_or_empty_log(data + "/admin.password");
+let r2: Int = check(tally, r_short.code != 0 && r_set.code == 0 && string_starts_with(r_file, "pbkdf2-sha256$")
+    && !contains(r_file, r_pass), "a short password is refused; a good one is stored as a PBKDF2 hash, never as itself",
+    "short: " + to_string(r_short.code) + ", set: " + to_string(r_set.code) + " " + clip(r_set.output + r_set.errors));
+let r_marker: String = "# analytics marker " + to_string(now_ms());
+let r_source: String = r_marker + "\n\nThe rest of the document.";
+let r_ran: String = await_run(port, run_id_of(post(port, "/api/run", check_body("bmx", r_source, ""), "10.9.0.1").body), 20);
+let r_none: Reply = get_as(port, "/admin/", "", "10.9.0.9");
+let r_wrong: Reply = get_as(port, "/admin/", "not the password at all", "10.9.0.9");
+let r3: Int = check(tally, r_none.status == 401 && contains(header_of(r_none, "www-authenticate"), "Basic")
+    && r_wrong.status == 401, "without the password, or with a wrong one, the report answers 401 and asks for it",
+    to_string(r_none.status) + " / " + to_string(r_wrong.status));
+let r_page: Reply = get_as(port, "/admin/", r_pass, "10.9.0.9");
+let r4: Int = check(tally, r_page.status == 200 && contains(r_page.body, "10.9.0.1") && contains(r_page.body, r_marker)
+    && contains(r_page.body, "ok, ") && contains(header_of(r_page, "cache-control"), "no-store"),
+    "with the password, the report names the address that ran, its code's first line, and how the run ended",
+    to_string(r_page.status) + " " + clip(r_page.body));
+// The marker's own code, by its hash: other runs in this suite came first, so it is not the first link.
+let r_hash: String = hash_hex(sha256_text(r_source));
+let r_day_at: Int = string_find(r_page.body, "/" + r_hash + "\"");
+let mutable r_link: String = "";
+if r_day_at >= 10 {
+    r_link = "/admin/code/" + substring(r_page.body, r_day_at - 10, 10) + "/" + r_hash;
+}
+let r_code: Reply = get_as(port, r_link, r_pass, "10.9.0.9");
+let r_climb: Reply = get_as(port, "/admin/code/2026-01-01/..%2f..%2fadmin.password", r_pass, "10.9.0.9");
+let r_code_anon: Reply = get_as(port, r_link, "", "10.9.0.9");
+let r5: Int = check(tally, r_code.status == 200 && r_code.body == r_source && r_climb.status == 404
+    && r_code_anon.status == 401, "a run's code is kept whole, shown only with the password, and no path climbs out",
+    r_link + ": " + to_string(r_code.status) + ", climb " + to_string(r_climb.status) + ", anonymous " + to_string(r_code_anon.status));
 
 let stopped: Capture = os_capture_status("kill " + master + " 2>/dev/null; sleep 1.5; true");
 let lingering: Capture = os_capture_status("ps -o pid= --ppid " + master + " 2>/dev/null | wc -l");

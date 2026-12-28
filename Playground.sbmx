@@ -2814,6 +2814,7 @@ pure function filebar_name(m: Model) -> String allocates {
             :span: child={run_label(model)} :!span:
         :!span:
     :!if:
+    :a: class=credit href="/privacy.html" target=_blank rel=noopener child="What is recorded" :!a:
     :a: class=credit href="https://star.burxt-lang.org" target=_blank rel=noopener child="Built with star-burxt" :!a:
 :!footer:
 
