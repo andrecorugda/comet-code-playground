@@ -57,7 +57,7 @@ Checking works without Docker; only Run needs it. Press Enter to stop.
 ## Host it
 
 [`deploy/README.md`](deploy/README.md) takes a fresh Ubuntu 24.04 server to a public HTTPS comet,
-step by step: DNS, Burxt 1.10.0, a `comet` user, the sandbox images, a Let's Encrypt certificate
+step by step: DNS, Burxt 1.12.0, a `comet` user, the sandbox images, a Let's Encrypt certificate
 through certbot, a systemd unit, and the firewall. comet serves HTTPS itself (no nginx or Caddy) and
 picks up a renewed certificate without a restart.
 
