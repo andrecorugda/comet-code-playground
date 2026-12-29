@@ -1,6 +1,6 @@
 # not-burxt: platform — GitHub Actions reads only YAML; every check this file runs is a Burxt program (tests/server.bx, tests/browser.bx, ui/make-samples.bx) or a byte comparison
 #
-# comet's CI: the published Burxt 1.12.0, the server's full suite with Docker, the samples, the page's
+# comet's CI: the published Burxt 1.13.0, the server's full suite with Docker, the samples, the page's
 # bytes, and the page itself in Chrome by real clicks.
 #
 # **Every step runs under `set -o pipefail`, set twice.** The shell below carries `-o pipefail`, and each
@@ -37,17 +37,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev
 
-      - name: Burxt 1.12.0, the published release, checked against SHA256SUMS
+      - name: Burxt 1.13.0, the published release, checked against SHA256SUMS
         # Exactly deploy/README.md step 3, so the guide's install is exercised on every push.
         run: |
           set -o pipefail
           cd /tmp
           ARCH=$(uname -m)
-          curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.12.0/burxt-1.12.0-linux-$ARCH.tar.gz
-          curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.12.0/SHA256SUMS
+          curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.13.0/burxt-1.13.0-linux-$ARCH.tar.gz
+          curl -fsSLO https://github.com/andrecorugda/burxt/releases/download/v1.13.0/SHA256SUMS
           grep "linux-$ARCH.tar.gz" SHA256SUMS | sha256sum -c -
-          tar xzf burxt-1.12.0-linux-$ARCH.tar.gz
-          cd burxt-1.12.0-linux-$ARCH
+          tar xzf burxt-1.13.0-linux-$ARCH.tar.gz
+          cd burxt-1.13.0-linux-$ARCH
           sudo cp burxt /usr/local/bin/
           sudo mkdir -p /usr/local/lib/burxt && sudo cp -r lib/* /usr/local/lib/burxt/
           burxt --version
