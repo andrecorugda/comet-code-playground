@@ -51,7 +51,7 @@ jobs:
           sudo cp burxt /usr/local/bin/
           sudo mkdir -p /usr/local/lib/burxt && sudo cp -r lib/* /usr/local/lib/burxt/
           burxt --version
-          burxt --version | grep -q '^burxt 1\.10\.0'
+          burxt --version | grep -qF 'burxt 1.13.0'   # plain, not escaped: a pin bump searching for the version must find this line too (ebb0157 missed it and was red)
 
       - name: The sandbox images install the Burxt comet is tested with
         # They pinned 1.7.0 for a release after comet moved to 1.8.1, and nothing compared the two.
