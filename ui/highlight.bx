@@ -413,8 +413,23 @@ class Lexed {
     next: Int,
 }
 
+// The language a file is coloured as: its own extension, not the tab it was opened under. A star
+// component's `logic/cart.bx` is Burxt, and was lexed as a star document (mostly plain) until this
+// decided it by name. A path with no known extension, or the main file (`""`), keeps the tab's.
+pure function lang_of_file(tab: String, path: String) -> String {
+    if len(path) == 0 { return tab; }
+    if string_ends_with(path, ".bx") { return "burxt"; }
+    if string_ends_with(path, ".sbmx") { return "star"; }
+    if string_ends_with(path, ".bmx") { return "bmx"; }
+    if string_ends_with(path, ".css") { return "css"; }
+    return tab;
+}
+
 pure function lex_line(lang: String, line: String, state: Int) -> Lexed allocates {
     let mutable out: [Run] = [];
+    if lang == "css" {
+        return Lexed { runs: css_runs(line), next: 0 };
+    }
     if lang == "burxt" {
         return Lexed { runs: bx_runs_from(line, 0), next: 0 };
     }

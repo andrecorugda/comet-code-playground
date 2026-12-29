@@ -2598,7 +2598,7 @@ pure function filebar_name(m: Model) -> String allocates {
         :div: class=scroller
             :div: class={{ "stack d" + digits(model) }}
                 :pre: class=hl aria-hidden=true
-                    :for: row in editor_rows(model.lang, editing_of(model), diags_here(model)) key to_string(row.n)
+                    :for: row in editor_rows(lang_of_file(model.lang, model.open_file), editing_of(model), diags_here(model)) key to_string(row.n)
                         :div: class={{ row_class(model, row.n) }}
                             :span: class={{ "gn " + row.mark }} title={{ line_note(diags_here(model), row.n) }} child={to_string(row.n)} :!span:
                             :div: class=cx

@@ -58,8 +58,8 @@
 <script type="module">
   import { openBlackHole } from './blackhole.js';
 
-  // The interface arrives packed by Black Hole (blackhole/build.bx): 162 KB instead of 315 KB of
-  // gzip, opened here by a 56 KB decoder written in Burxt. If anything about that fails — an old
+  // The interface arrives packed by Black Hole (blackhole/build.bx): 141 KB instead of 316 KB of
+  // gzip (Burxt 1.13.0, measured 2026-12-29), opened here by a 63 KB decoder written in Burxt. If anything about that fails — an old
   // browser, a refused file — the page loads the gzip copy instead, so a visitor never sees why.
   //
   // star's driver is imported after the decode has started rather than before, so the two
